@@ -41,7 +41,7 @@ static int check(void) {
         if (d[1] == 5) {
             CHECK(d[0] == 7 && d[7] == 6 && d[8] == 0x30 && !d[9]);
             CHECK(d[2] == (endpoints == 0 ? 0x81 : endpoints == 1 ? 8 : 0x89));
-            CHECK(endpoints ? (d[3] == 2 && !d[4] && d[5] == 4) : (d[3] == 3 && d[4] == 8));
+            CHECK(endpoints ? (d[3] == 2 && !d[4] && d[5] == 4) : (d[3] == 3 && d[4] == 16));
             endpoints++;
         }
         offset += d[0];

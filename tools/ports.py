@@ -1,4 +1,5 @@
 """Linux controls specific to the two empty-companion root ports on this bench."""
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess as sp
 import time
@@ -63,13 +64,14 @@ def detach(paths=PATHS):
     require(all(not d.exists() for d, _ in bindings), "driver still bound")
 
 
-def cycle(path):
+@contextmanager
+def disconnected(path):
     ss, hs = roots(path)
     print(f"reenumerating {path}", flush=True)
     try:
         (hs / "disable").write_text("1")
         (ss / "disable").write_text("1")
-        time.sleep(1)
+        yield
     finally:
         try:
             (ss / "disable").write_text("0")
@@ -84,3 +86,8 @@ def cycle(path):
             return
         time.sleep(.2)
     raise RuntimeError(f"{path} did not return at SuperSpeed")
+
+
+def cycle(path):
+    with disconnected(path):
+        time.sleep(1)

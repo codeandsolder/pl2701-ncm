@@ -18,7 +18,8 @@
 #if NCM_FRAMES < 1 || NCM_FRAMES > 40 || NCM_SEGMENT < 1514 || NCM_SEGMENT > 8192
 #error Invalid NCM datagram limits
 #endif
-#if NCM_NTB_BYTES > 16384 || NCM_NTB_BYTES < 2048 || NCM_NTB_BYTES < (NCM_SEGMENT + 28 + 4*NCM_FRAMES)
+#if NCM_NTB_BYTES > 16384 || NCM_NTB_BYTES < 2048 ||                                               \
+    NCM_NTB_BYTES < (NCM_SEGMENT + 28 + 4 * NCM_FRAMES)
 #error NTB must fit a complete datagram, header, NDP, terminator and alignment
 #endif
 #if PL_PRIMARY_KIB != 8 && PL_PRIMARY_KIB != 4

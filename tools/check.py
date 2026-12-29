@@ -8,7 +8,7 @@ import socket
 import sys
 import time
 
-from bench import child, snapshot
+from bench import child, latency, snapshot
 from fixture import command, exclusive, isolated, ns, require
 
 
@@ -56,32 +56,70 @@ def stream(mode, host, length, seed):
         print(f"{mode} {host} {length} bytes in {time.monotonic()-start:.3f}s")
 
 
-def check(driver, mtu, size):
-    with isolated(driver, mtu) as (names, ifaces):
+def datagrams(mode, host, mtu, seed):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    maximum = mtu - (48 if family == socket.AF_INET6 else 28)
+    endpoint = (host, 28000 + seed)
+    rng = random.Random(seed)
+    # 72-byte Linux NTB16 header/table for 12 entries plus alignment,
+    # Ethernet, IP and UDP. Test around USB packet and MTU boundaries.
+    prefix = 74 + 14 + (mtu-maximum)
+    sizes = {0, 1, 7, 37, 64, 128, 511, 512, 513, maximum-1, maximum}
+    for boundary in range(1024, maximum+prefix+1, 1024):
+        sizes.update(range(boundary-prefix-1, boundary-prefix+2))
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(4)
+        if mode == "echo":
+            sock.bind(endpoint)
+            print("ready", flush=True)
+        else:
+            sock.connect(endpoint)
+        for size in sorted(s for s in sizes if 0 <= s <= maximum):
+            pkt = rng.randbytes(size)
+            if mode == "echo":
+                got, peer = sock.recvfrom(65535)
+                require(got == pkt, f"invalid UDP request ({size} bytes)")
+                require(sock.sendto(got, peer) == size, "short UDP echo")
+            else:
+                require(sock.send(pkt) == size and sock.recv(65535) == pkt,
+                        f"invalid UDP response ({size} bytes)")
+        if mode != "echo":
+            print(f"UDP from zero to {maximum} payload bytes returned intact via {host}")
+
+
+def check(driver, mtu, size, self_test):
+    from autolink import virtual_pair
+    require(1280 <= mtu <= 8178, "expected MTU between 1280 and 8178 for IPv6 and NCM")
+    with (virtual_pair(mtu) if self_test else isolated(driver, mtu)) as (names, ifaces):
         traffic(names, ifaces, mtu, size)
 
 
 def traffic(names, ifaces, mtu, size):
     a, b = names
-    command(*ns(a, "ping", "-4", "-c", "4", "-W", "1", "-i", ".1", "-s", str(mtu-28),
-                "-M", "do", "192.0.2.2"))
-    command(*ns(b, "ping", "-6", "-c", "4", "-W", "1", "-i", ".1", "-s", str(mtu-48),
-                "-M", "do", "fd27:1::1"))
+    pairs = ((a, b, "192.0.2.2", 3), (b, a, "fd27:1::1", 7))
+    for src, dst, ip, seed in pairs:
+        size_arg = str(mtu - (48 if ":" in ip else 28))
+        pings = command(*ns(src, "ping", "-n", "-c", "4", "-W", "1", "-i", ".1",
+                            "-s", size_arg, "-M", "do", ip))
+        require(not latency(pings)["lost"], pings)
     before = snapshot(names, ifaces)
     with ExitStack() as stack:
         processes = []
-        for mode in ("rx", "tx"):
-            for src, dst, ip, seed in ((a, b, "192.0.2.2", 3), (b, a, "fd27:1::1", 7)):
-                command_line = ns(dst if mode == "rx" else src, sys.executable, "-B",
-                                  str(Path(__file__).resolve()), mode, ip, str(size+seed), str(seed))
+        for mode in ("echo", "udp", "rx", "tx"):
+            for src, dst, ip, seed in pairs:
+                receiver = mode in ("rx", "echo")
+                amount = mtu if mode in ("udp", "echo") else size+seed
+                command_line = ns(dst if receiver else src, sys.executable, "-B",
+                                  str(Path(__file__).resolve()), mode, ip, str(amount), str(seed))
                 proc = stack.enter_context(child(*command_line))
-                if mode == "rx":
+                if receiver:
                     require(proc.stdout.readline().strip() == "ready", "receiver failed")
                 processes.append(proc)
         for proc in processes:
             msg = proc.communicate(timeout=120)[0]
             require(proc.returncode == 0, "peer failed")
-            print(msg.rstrip())
+            if msg:
+                print(msg.rstrip())
     after = snapshot(names, ifaces)
     for iface, first, last in zip(ifaces, before, after):
         for direction in ("rx", "tx"):
@@ -93,12 +131,15 @@ def traffic(names, ifaces, mtu, size):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in ("tx", "rx"):
         stream(sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+    elif len(sys.argv) > 1 and sys.argv[1] in ("udp", "echo"):
+        datagrams(sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--driver", choices=["rndis_host", "cdc_ncm"], default="cdc_ncm")
         parser.add_argument("--mtu", type=int, default=1500)
         parser.add_argument("--mib", type=int, default=512)
+        parser.add_argument("--self-test", action="store_true", help="use two private veth interfaces")
         args = parser.parse_args()
         require(0 < args.mib <= 8192, "expected 1..8192 MiB")
         with exclusive():
-            check(args.driver, args.mtu, args.mib * 1024 * 1024)
+            check(args.driver, args.mtu, args.mib * 1024 * 1024, args.self_test)

@@ -1,16 +1,42 @@
-# PL2701 NCM hardware benchmark reference
+# PL2701 NCM
 
-This source builds the RAM image used for the 15,360-byte, 12-datagram, 8 KiB FIFO
-tests on a V9b-equipped JUC500. It has an 8-byte interrupt endpoint with a
-two-part speed notification. The regular branch carries later development,
-full documentation and the hardware results.
+Network-only firmware for the j5create JUC500 USB bridge. Plug the ends into two SuperSpeed hosts and each sees one CDC-NCM Ethernet interface. The PL2701's 8051 handles USB control requests and link state. Its hardware FIFOs carry the traffic directly between the hosts. Linux uses the stock `cdc_ncm` driver. The USB configuration has no disk, HID or Wormhole interface.
 
-Run `make image test sim adapter-sim` with SDCC 4.6.0 #16555 and s51. The
-SHA-256 of `build/active.ihx` should be
-`17b37a92e9cc67f464f27b3a8e3e5c64237dcc2927e9145293ee0db77c27937e`.
+**Bench status, 30 December 2026.** An earlier RAM build measured **4.64 Gbit/s aggregate TCP** at MTU 1500 versus 2.99 Gbit/s on the original RNDIS configuration of the same diagnostic cable. A jumbo run reached 4.80 Gbit/s. These are short, same-host tests on separate AMD controllers. Idle ping increased from 0.11 to 2.7 ms with the Linux NCM defaults. See [measurements and limitations](RESULTS.md) and [individual trials](results/trials.csv).
 
-This is a sparse RAM overlay for an existing lab cable. Never flash this file.
-The boot ROM and diagnostic firmware are external to this repository. Heavy
-unpaced vendor control traffic wedged the MCU during a later profile change.
-Use the current branch's guarded host tools, which support `--build` for a
-specific pair of IHX and map files. Keep both plugs accessible for recovery.
+There is an unresolved hardware failure. After many firmware switches and diagnostic reads, endpoint zero on both ends timed out. Network data still passed, then resetting the USB connection left the cable unable to enumerate. Both plugs must lose power together to restart the MCU. **No persistent changes were made to the cable.** An ordinary factory cable cannot use this RAM loader.
+
+## Builds and evidence
+
+| Build | Dependencies on the cable | What has been tested |
+|---|---|---|
+| Git tag `bench-irq8` | On-chip mask ROM and resident V9b lab patch | Physical dual-controller loopback. Two separate 8-byte speed packets. |
+| `make image` | Same ROM and V9b, with a guarded host-side installer | Current C control path, single 16-byte speed packet. Tested with native mocks, 8051 simulation and Linux USB/IP. Physical retest pending. |
+| `make standalone` | Mask ROM entry points only | Independent C code and jump table. Runs against the captured mask ROM in simulation and with a Linux guest. No V9b request or firmware update endpoint. No physical test or flash installer. |
+
+The sparse Intel HEX files in `build/` are **not flash images**. No vendor firmware, bootloader or proprietary application is distributed. The [MIT license](LICENSE) covers this project's code.
+
+## Build and test without a cable
+
+Use GNU Make, Python 3.11+, a native C17 compiler, SDCC for MCS-51 including `sdas8051`, uCsim `s51` and libusb-1.0 development headers. Debian/Ubuntu package names include `build-essential python3 sdcc sdcc-ucsim libusb-1.0-0-dev`. The Makefile also detects the unpacked Arch tools under `build/compiler/usr/bin`.
+
+```sh
+make test wire
+make size sim adapter-sim standalone-sim loader-test
+```
+
+- `test` runs native control and hardware-register tests. `wire` only compiles the separate raw transport tester.
+- `size` and `sim` measure and execute a small-model unit test. The actual firmware uses the large memory model. `adapter-sim` and `standalone-sim` build and run those linked 8051 programs.
+- `loader-test` tests interrupted installation, restoration and identity checks with a simulated cable.
+- `make vm-test` or `make vm-test-standalone` boots a diskless Linux guest with a pair of simulated SuperSpeed ports. Linux sends requests to the linked 8051 firmware in uCsim. The guest checks driver binding, link state, scoped IPv6, UDP, TCP, reconnects and jumbo frames. This test needs a local x86-64 kernel and userspace matching [tests/vm.py](tests/vm.py), including QEMU, bsdcpio, iproute2, ethtool, ping and the vhci_hcd and cdc_ncm modules. Set `TEST_KERNEL` to an installed release to test a different kernel.
+- With the owner's known 64 KiB CODE capture, `make rom-sim rom-soak vm-test-rom V9B=/absolute/path/to/lab-code.bin` also exercises mask-ROM startup, concurrent EP0 requests, timer interrupts and Linux enumeration through the ROM. The soak runs 131,072 reads by default. All merged images live in temporary directories. See [test boundaries](docs/design.md).
+
+The shared [strict C workflow](.github/workflows/ci.yml) checks formatting, GCC diagnostics and static analysis, Clang with ASan and UBSan, and SDCC plus simulator tests. Its provider revision is pinned to a local commit in `codeandsolder/ci-workflows` and must be published before GitHub can fetch it.
+
+## Using it
+
+The [bench guide](docs/bench.md) covers volatile installation, verification, rollback and benchmarking on the exact development fixture. The installer targets a known, already modified V9b cable and checks the physical socket, speed, serial hash, loader and CODE preimage. Use it on trusted machines only. The lab channel has privileged access to the device.
+
+No IP configuration is embedded. The hosts can use automatically assigned IPv6 link-local addresses. For example, on Linux find an address with `ip -6 addr show dev INTERFACE scope link` and ping it from the other host with `ping -6 PEER_ADDRESS%LOCAL_INTERFACE`. For IPv4 use normal host networking configuration. No DHCP server runs on the MCU.
+
+The target is two SuperSpeed ends. USB 2, mixed speeds, suspend/resume and Windows hardware are unverified. The descriptors target the [standard Windows NCM driver](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/supported-usb-classes) too. There is no custom Windows driver or INF.

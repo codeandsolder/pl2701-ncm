@@ -1,0 +1,175 @@
+/* Run the adapter code against XDATA with a controllable DMA completion. */
+#include "pl2701.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifndef STANDALONE
+extern volatile uint8_t pcon, interrupts;
+#endif
+extern uint8_t dma_ready;
+
+static void test_setup(void) {
+    memset(setup, 0, 8);
+    setup[0] = 0x80;
+    setup[1] = 6;
+    setup[3] = 2;
+    setup[6] = 255;
+    assert(handle_setup(0) == NCM_CONFIG_LEN);
+    assert(memcmp(payload, ncm_config, NCM_CONFIG_LEN) == 0);
+    setup[2] = 1;
+    assert(handle_setup(0) == NCM_STALL);
+    setup[2] = NCM_MAC_INDEX;
+    setup[3] = 3;
+    memset(XADDR(0xfff4), 0x33, 6);
+    provision();
+    assert(!memcmp(XADDR(0x17e0), XADDR(0xfff4), 6));
+    assert(handle_setup(1) == 26 && payload[2] == '3' && payload[4] == '2' && payload[24] == '3');
+    setup[6] = 1;
+    assert(handle_setup(0) == 1);
+    setup[0] = 0xc0;
+    assert(handle_setup(1) == NCM_STALL);
+
+    for (uint8_t side = 0; side < 2; side++) {
+        memset(setup, 0, 8);
+        setup[0] = 0xa1;
+        setup[1] = 0x85;
+        setup[6] = 4;
+        assert(handle_setup(side) == 4);
+        setup[0] = 0x21;
+        setup[1] = 0x86;
+        uint8_t *in = XADDR(side ? 0x267 : 0x168);
+        memcpy(in, payload, 4);
+        assert(handle_setup(side) == 0);
+        in[3] = 1;
+        assert(handle_setup(side) == NCM_STALL);
+        setup[6] = 3;
+        assert(handle_setup(side) == NCM_STALL);
+        setup[6] = 4;
+        setup[7] = 1;
+        assert(handle_setup(side) == NCM_STALL);
+    }
+}
+
+static void test_carrier(void) {
+    const uint8_t open[] = {1, 11, 1, 0, 1, 0, 0, 0};
+    memcpy(setup, open, sizeof open);
+    xram[0xfc01] = xram[0xfe01] = 0x82;
+    assert(handle_setup(0) == 0);
+    poll_link();
+    assert(!ncm_link() && !xram[0x17ea]);
+    assert(handle_setup(1) == 0);
+    bus_event(0);
+    assert(ncm_link());
+    xram[0xfd53] = 1; /* DMA in use */
+    poll_link();
+    assert(xram[0x17ea] && pending[0] == 2 && pending[1] == 2);
+    assert(xram[0xfd31] == 8 - PL_PRIMARY_KIB);
+    xram[0xfd53] = 0;
+    xram[0xfc8e] = 1; /* stale packet */
+    xram[0xfe89] = 4;
+    poll_link();
+    assert(pending[0] == 2 && pending[1] == 2);
+    xram[0xfc8e] = xram[0xfe89] = 0;
+    dma_ready = 0;
+    poll_link();
+    assert(xram[0x17ec] == 2 && !xram[0xfd53] && !xram[0xfc89] && !xram[0xfe89]);
+    assert(pending[0] == 2 && pending[1] == 2);
+    dma_ready = 1;
+    poll_link();
+    assert(xram[0x1001] == 0x2a && xram[0x1401] == 0x2a);
+    assert(xram[0x100b] == 0x95 && xram[0x140b] == 0x95 && xram[0xfd51] == 16);
+    poll_link();
+    assert(xram[0xfd51] == 8);
+    assert(xram[0x1002] == 1 && xram[0x1402] == 1 && !pending[0] && !pending[1]);
+    for (uint8_t side = 0; side < 2; side++) {
+        uint8_t *status = XADDR(side ? 0xfe01 : 0xfc01);
+        *status = 0x80;
+        poll_link();
+        assert(!ncm_link() && !xram[0x17ea] && !xram[0x1002] && !xram[0x1402]);
+        *status = 0x82;
+        poll_link();
+        assert(!ncm_link());
+        assert(handle_setup(side) == 0 && ncm_link());
+        poll_link();
+        poll_link();
+        poll_link();
+    }
+    setup[0] = 0;
+    setup[1] = 9;
+    setup[4] = 0;
+    assert(handle_setup(0) == 254 && !ncm_link());
+}
+
+#ifdef STANDALONE
+static void test_board(void) {
+    memset(setup, 0, 8);
+    setup[0] = 0x80;
+    setup[1] = 6;
+    setup[3] = 1;
+    setup[6] = 255;
+    assert(handle_setup(0) == 18 && payload[7] == 9 && payload[17] == 1);
+    assert(payload[14] == 0 && payload[15] == 2 && payload[16] == 3);
+    setup[3] = 3;
+    assert(handle_setup(1) == 4 && payload[2] == 9 && payload[3] == 4);
+    setup[2] = 1;
+    assert(handle_setup(1) == NCM_STALL);
+    setup[2] = 2;
+    assert(handle_setup(1) == 22 && payload[0] == 22 && payload[2] == 'P');
+    setup[2] = 3;
+    assert(handle_setup(0) == 26 && payload[24] == '2');
+    assert(handle_setup(1) == 26 && payload[24] == '3');
+    setup[2] = 0;
+    setup[3] = 15;
+    assert(handle_setup(1) == 254);
+    setup[0] = 0xc0;
+    setup[1] = 0xf7;
+    assert(handle_setup(1) == NCM_STALL);
+}
+#else
+static void test_loader(void) {
+    static const struct {
+        unsigned start;
+        unsigned stop;
+    } slots[] = {
+#define REGION(name, start, end) {start, end},
+#include "regions.def"
+#undef REGION
+    };
+    memset(XADDR(0x1600), 0x69, 255);
+    for (uint8_t i = 0; i < sizeof slots / sizeof slots[0]; i++) {
+        unsigned start = slots[i].start;
+        unsigned size = slots[i].stop - start;
+        memset(XADDR(start - 1), 0x55, size + 2);
+        xram[0x17ef] = i;
+        xram[0x17f0] = 0xc1;
+        pcon = 0x45;
+        interrupts = 1;
+        load_region();
+        assert(!interrupts && pcon == 0x45 && xram[0x17f0] == 0xd1);
+        assert(xram[start - 1] == 0x55 && xram[start + size] == 0x55);
+        assert(!memcmp(XADDR(start), XADDR(0x1600), size));
+    }
+    interrupts = 1;
+    xram[0x17ef] = 255;
+    xram[0x17f0] = 0xc1;
+    load_region();
+    assert(interrupts && xram[0x17f0] == 0xd3);
+    xram[0x17ef] = xram[0x17f0] = 0;
+    load_region();
+    assert(interrupts && xram[0x17f0] == 0xd3);
+}
+#endif
+
+int main(void) {
+    test_setup();
+    test_carrier();
+#ifdef STANDALONE
+    test_board();
+    puts("standalone descriptors, carrier and DMA recovery checks passed");
+#else
+    test_loader();
+    puts("adapter control, carrier, DMA recovery and staging checks passed");
+#endif
+    return 0;
+}

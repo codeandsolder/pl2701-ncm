@@ -5,8 +5,12 @@
 #include "ncm.h"
 #include "pl2701.h"
 
+#ifdef __SDCC_mcs51
 __sfr __at(0x87) pcon;
 __sbit __at(0xaf) interrupts;
+#else
+extern volatile uint8_t pcon, interrupts;
+#endif
 static const CODE struct region {
     uint16_t start;
     uint8_t size;
@@ -25,12 +29,13 @@ void load_region(void) {
         return;
     }
     count = regions[id].size;
-    dst = (volatile XDATA uint8_t *)regions[id].start;
+    dst = XADDR(regions[id].start);
     interrupts = 0;
     saved = pcon;
     pcon = saved | 0x10;
-    for (i = 0; i < count; ++i)
+    for (i = 0; i < count; ++i) {
         dst[i] = REG(0x1600 + i);
+    }
     pcon = saved;
     REG(0x17f0) = 0xd1;
 }

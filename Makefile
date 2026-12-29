@@ -7,14 +7,34 @@ AS51 ?= $(if $(wildcard $(LOCAL)/sdas8051),$(LOCAL)/sdas8051,sdas8051)
 MCU := $(SDCC) -mmcs51 --model-small $(SDCCFLAGS) --opt-code-size -I../firmware
 
 .PHONY: test size sim wire
-test: build/test
+test: build/test build/adapter build/adapter-standalone
 	./build/test
+	./build/adapter
+	./build/adapter-standalone
 
 build:
 	mkdir -p $@
 
 build/test: tests/control.c firmware/ncm.c firmware/notification.c firmware/ncm.h firmware/settings.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Ifirmware tests/control.c firmware/ncm.c firmware/notification.c $(LDFLAGS) -o $@
+
+MODEL = tests/model.c $(wildcard firmware/*.c)
+build/adapter: tests/adapter.c $(MODEL) firmware/*.h firmware/regions.def | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Ifirmware tests/adapter.c $(MODEL) $(LDFLAGS) -o $@
+
+build/adapter-standalone: tests/adapter.c $(MODEL) firmware/*.h firmware/regions.def | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTANDALONE -Ifirmware tests/adapter.c $(filter-out firmware/loader.c,$(MODEL)) $(LDFLAGS) -o $@
+
+.PHONY: vm-test vm-test-standalone vm-test-rom
+vm-test: image
+	python3 -B tests/vm.py "$(SIM)"
+
+vm-test-standalone: standalone
+	python3 -B tests/vm.py "$(SIM)" standalone
+
+vm-test-rom: standalone
+	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }
+	python3 -B tests/vm.py "$(SIM)" standalone "$(abspath $(V9B))"
 
 build/ncm.rel: firmware/ncm.h firmware/settings.h firmware/ncm.c | build
 	cd build && $(MCU) -c ../firmware/ncm.c
@@ -33,9 +53,9 @@ sim: build/ncm.rel build/notification.rel
 	grep -E '^0xfffe[[:space:]]+a5[[:space:]]' build/sim.log
 
 wire: | build
-	$(CC) $(CPPFLAGS) $(CFLAGS)  tests/wire.c $(LDFLAGS) -o build/wire -lusb-1.0 -pthread
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/wire.c $(LDFLAGS) -o build/wire -lusb-1.0 -pthread
 
-.PHONY: image adapter-sim
+.PHONY: image adapter-sim loader-test
 image: build/active.ihx
 
 build/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/*.c firmware/*.h tools/link.py tools/image.py | build
@@ -43,3 +63,28 @@ build/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/*.c fi
 
 adapter-sim: image
 	cd build && python3 -B ../tools/sim.py "$(SIM)"
+
+loader-test: image
+	PYTHONPATH=tools python3 -B tests/host.py
+
+.PHONY: standalone standalone-sim rom-sim
+standalone: build/standalone/active.ihx
+
+standalone-sim: standalone
+	cd build/standalone && python3 -B ../../tools/sim.py "$(SIM)" --standalone
+
+build/standalone/active.ihx: Makefile firmware/abi.asm firmware/*.c firmware/*.h tools/link.py tools/image.py | build
+	mkdir -p build/standalone
+	cd build/standalone && python3 -B ../../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS) --standalone
+
+rom-sim: image standalone
+	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }
+	cd build && python3 -B ../tools/rom_sim.py "$(SIM)" "$(abspath $(V9B))"
+
+.PHONY: rom-soak
+ROUNDS ?= 64
+rom-soak: image
+	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }
+	cd build && $(SDCC) -mmcs51 --model-large $(SDCCFLAGS) -c ../tests/soak.c
+	cd build && $(SDCC) -mmcs51 --model-large $(SDCCFLAGS) --nostdlib --code-loc 0xc000 --xram-loc 0x1820 -o soak.ihx soak.rel
+	cd build && python3 -B ../tools/soak.py "$(SIM)" "$(abspath $(V9B))" "$(ROUNDS)"

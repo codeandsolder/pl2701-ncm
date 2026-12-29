@@ -1,0 +1,15 @@
+name: Firmware
+on:
+  pull_request:
+  push:
+permissions:
+  contents: read
+
+jobs:
+  strict-c:
+    uses: codeandsolder/ci-workflows/.github/workflows/strict-c.yml@5bf3b22f3224742bf24d12578e15892fc137ae6f
+    with:
+      native-command: make test wire
+      native-packages: libusb-1.0-0-dev
+      sdcc-command: make size sim adapter-sim standalone-sim loader-test
+      sdcc-packages: sdcc-ucsim

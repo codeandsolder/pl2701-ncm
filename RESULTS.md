@@ -1,0 +1,82 @@
+# JUC500 measurements, 2026-12-29 to 30
+
+The network-only code improved full-duplex TCP from **2.99 to 4.64 Gbit/s** at MTU 1500 on this cable. The best single jumbo-frame run was **4.80 Gbit/s**. The increase came with a real small-packet cost. A quiet IPv4 ping averaged about 2.7 ms with the default NCM timer and 0.11 ms on RNDIS.
+
+## Method
+
+Both plugs of one PL2701, SuperSpeed 5000M, direct root ports 4-1 and 6-1 on the two AMD 1022:1639 xHCI functions 04:00.3 and 04:00.4. Linux 7.3.1-1-cachyos, iperf 3.22, one stream per direction. Each interface had its own network namespace. The source and destination IP stacks could only communicate across the cable. This tests a single machine with two USB controllers. Results can change with different PCs, ports, drivers or hubs.
+
+The reference is the RNDIS interface of the already installed V9b diagnostic image, with the original USB configuration and 4 KiB primary allocation. It is not a fresh factory flash. The network firmware ran in volatile patch RAM. No NOR programming was performed. Both variants used the kernel's own network driver. The custom TUN transport was not running.
+
+- One warm-up second was omitted, then 4 to 6 measured seconds per trial. Runs with three directions rotated their order. Duplex is simultaneous receiver goodput in both directions. Each row in [trials.csv](results/trials.csv) is a timed trial. The report checks total received bytes divided by the common receive interval.
+- The idle sample is 20 pings at 50 ms intervals before each series. Loaded ICMP ran at approximately 20 Hz. Interface counters and estimated host busy cores cover the entire run including warm-up. CPU use includes unrelated processes. Framing is the driver's aggregate transmit overhead divided by interface bytes plus overhead.
+- [tools/bench.py](tools/bench.py) records local JSON lines, including per-second intervals. [tools/report.py](tools/report.py) regenerates the data table without host addresses. Old runs with no sysfs profile record have blank configuration columns.
+
+## Physical hardware
+
+Medians in Gbit/s. A dash means that direction was not run separately.
+
+| Series | MTU | Each direction tested | 4-1 → 6-1 | 6-1 → 4-1 | Duplex | Loaded mean RTT, duplex |
+|---|---:|---|---:|---:|---:|---:|
+| RNDIS reference | 1500 | 3 × 6 s | 1.645 | 1.662 | 2.987 | 2.76 ms |
+| First NCM, 16384 / 40 / 4 | 1500 | 3 × 6 s | 2.312 | 2.314 | 4.396 | 3.19 ms |
+| NCM, 15360 / 20 / 8 | 1500 | 2 × 6 s | 2.439 | 2.464 | 4.569 | 3.16 ms |
+| NCM, 15360 / 12 / 8 | 1500 | 1 forward, 2 duplex × 5 s | 2.441 | — | **4.642** | 2.96 ms |
+| NCM, 15360 / 20 / 8 | 3750 | 1 × 6 s | 2.488 | — | 4.747 | 2.64 ms |
+| NCM, 15360 / 20 / 8 | 7500 | 1 × 6 s | 2.502 | — | **4.805** | 1.27 ms |
+
+The three profile values are maximum NTB bytes, datagrams per block and primary FIFO KiB per direction. The best default-MTU pair measured 4.648 and 4.636 Gbit/s, an increase of 55.4% over the RNDIS median. Each of those two duplex runs had zero TCP retransmissions, zero interface drops and zero missed pings. Differences of a few hundredths of a Gbit/s need a longer crossover test. These are short trials, not a sustained ceiling.
+
+### Default Linux settings
+
+The first ten profiles used two 5 s duplex measurements around a 5 s forward test, plus a separate simultaneous IPv4 and IPv6 integrity check. All used MTU 1500. The comparison below orders results by measured duplex goodput.
+
+| NTB bytes | Datagrams | KiB | Duplex Gbit/s | Forward Gbit/s |
+|---:|---:|---:|---:|---:|
+| 15360 | 12 | 8 | 4.642 | 2.441 |
+| 15360 | 20 | 4 | 4.612 | 2.437 |
+| 12288 | 14 | 8 | 4.592 | 2.407 |
+| 15360 | 20 | 8 | 4.578 | 2.442 |
+| 15360 | 40 | 8 | 4.567 | 2.427 |
+| 9216 | 13 | 8 | 4.531 | 2.362 |
+| 13824 | 20 | 8 | 4.524 | 2.413 |
+| 15520 | 20 | 8 | 4.450 | 2.376 |
+| 15464 | 16 | 8 | 4.440 | 2.382 |
+| 16384 | 40 | 8 | 4.431 | 2.307 |
+
+A subsequent 15360 / 10 / 8 run returned 4.599 duplex and 2.434 forward. EP0 was already unresponsive in this last case. The hardware forwarding path kept working.
+
+A 15 KiB block fits ten full-size frames and room for NCM bookkeeping, with much less zero padding than 16 KiB. Measured framing overhead fell from about 7.2% on the initial duplex profile to 2.5% with 12 datagrams. The small matched comparison at 20 datagrams gave no evidence of a benefit from a larger FIFO on its own. See [Linux cdc_ncm framing and padding](https://codebrowser.dev/linux/linux/drivers/net/usb/cdc_ncm.c.html).
+
+### Optional Linux settings
+
+On the first image, disabling padding via `min_tx_pkt=65535` yielded 4.604 Gbit/s in one duplex run. The smaller NTB achieved similar throughput without changing host settings. Experiments with `tx_timer_usecs` also used the first 16 KiB image. Each setting had one 4 s duplex and one 4 s forward run.
+
+| Timer µs | Idle mean ms | Duplex Gbit/s | Retransmits, both tests | Host TX drops, both tests |
+|---:|---:|---:|---:|---:|
+| 400 | 2.711 | 4.354 | 1 | 1 |
+| 200 | 1.428 | 4.397 | 3 | 3 |
+| 100 | 0.808 | 4.395 | 4 | 4 |
+| 40 | 0.419 | 4.349 | 11 | 11 |
+| 15 | 0.282 | 4.312 | 13 | 53 |
+| 5 | 0.199 | 4.165 | 226 | 317 |
+| 0 | 0.164 | 1.856 | 2 | 0 |
+
+No permanent host tuning. Short timers need validation with the chosen smaller block size before recommending them.
+
+### Correctness and recovery
+
+- The raw transport passed 416 checked NTB16 blocks and 96 explicit zero-length terminators *in each direction* over the stock primary endpoints. That included consecutive full 16 KiB transfers.
+- Simultaneous TCP payload comparison used independent IPv4 and IPv6 streams with sequence numbers and uneven writes. Both directions passed 512 MiB plus a tail on the first image, 256 MiB plus a tail on the second, and 128 MiB plus a tail at MTU 7500. Each of the ten profiles above passed 64 MiB plus a tail per direction. Full-MTU IPv4 and IPv6 pings were also checked.
+- The compact profile's separate integrity run logged one host TX drop. A few other integrity runs also had TX drops. All received bytes matched. Across the 79 timed tests, the receivers counted 169,815,703,552 bytes and there were no reported RX drops, interface errors or missed loaded pings. TCP retransmissions and TX drops are preserved in the CSV. These results do not guarantee lossless UDP.
+- First firmware missed a disconnect until the next reset. Polling both controller speed states fixed the one-sided test. Disabling 4-1 made the other end report no carrier, and traffic resumed after re-enumeration.
+- A short vendor staging reply interrupted one restore. Both ports matched the same known intermediate image and recovery restored all 8,192 V9b bytes on each end. The host now verifies short scratch writes and never blindly repeats a commit.
+- Under repeated, unpaced 8-byte lab reads, a later verification saw an inconsistent byte. Five independent complete reads then matched. After more switches both EP0s timed out. A 64 MiB plus tail test per direction and the 10-datagram benchmark still passed. Neither USB reset nor a logical disconnect recovered EP0. Both root hubs report no power switching. The MCU requires a physical cold disconnect. Pacing diagnostic requests is a mitigation awaiting a hardware retest. The cause remains open.
+
+The physical benchmark reference is the local tag `bench-irq8`. Building with SDCC 4.6.0 #16555 reproduces the tested IHX byte for byte. It used two 8-byte speed packets. Results for the later single 16-byte notification design must be distinguished from these measurements.
+
+## Simulation and driver tests
+
+The standalone firmware ran with the captured mask ROM in uCsim. In an isolated QEMU guest both Linux 7.3.1-1-cachyos and 6.18.55-2-cachyos-lts bound the unmodified `cdc_ncm` driver on both simulated SuperSpeed ports. The guest exercised the real 8051 USB interrupt vectors, EP0 dispatch and C code. The bridge model checked the NTH16, NDP16, payload alignment and frame bounds on transfers in both directions. Each kernel passed automatic IPv6 link-local pings, speed and carrier checks, bidirectional TCP payload comparisons, UDP echoes through full MTU, reconnects at each end with stable MACs and MTU 7500 traffic.
+
+The V9b 10-datagram build active at the time of the hardware failure and the new 16-byte interrupt build each passed an additional 131,072 simulated diagnostic reads. The test fired both USB interrupts together and ran the timer ISR during the test. Every returned byte matched CODE. No failure was reproduced. Real USB timing, DMA, controller state, power and physical resets remain outside the model. These results establish neither a fix for the physical timeout nor a sustained throughput figure. See [the design and test boundaries](docs/design.md).
