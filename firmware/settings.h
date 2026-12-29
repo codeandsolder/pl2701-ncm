@@ -1,0 +1,28 @@
+#ifndef PL2701_SETTINGS_H
+#define PL2701_SETTINGS_H
+
+/* Each end advertises the same limit. There is no MCU repacking. */
+#ifndef NCM_NTB_BYTES
+#define NCM_NTB_BYTES 15360
+#endif
+#ifndef NCM_FRAMES
+#define NCM_FRAMES 12
+#endif
+#ifndef NCM_SEGMENT
+#define NCM_SEGMENT 8192
+#endif
+#ifndef PL_PRIMARY_KIB
+#define PL_PRIMARY_KIB 8
+#endif
+
+#if NCM_FRAMES < 1 || NCM_FRAMES > 40 || NCM_SEGMENT < 1514 || NCM_SEGMENT > 8192
+#error Invalid NCM datagram limits
+#endif
+#if NCM_NTB_BYTES > 16384 || NCM_NTB_BYTES < 2048 || NCM_NTB_BYTES < (NCM_SEGMENT + 28 + 4*NCM_FRAMES)
+#error NTB must fit a complete datagram, header, NDP, terminator and alignment
+#endif
+#if PL_PRIMARY_KIB != 8 && PL_PRIMARY_KIB != 4
+#error Unsupported primary FIFO size
+#endif
+
+#endif

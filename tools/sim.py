@@ -1,0 +1,125 @@
+"""Run linked MCS-51 entry points in uCsim. USB/DMA are memory models only."""
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+
+from fixture import require
+from image import regions, symbols, read_hex
+
+
+class Sim:
+    def __init__(self):
+        self.log = []
+        self.expected = []
+        self.names = symbols("active.map")
+        self.runs = 0
+
+    def write(self, space, start, data):
+        data = bytes(data)
+        for pos in range(0, len(data), 16):
+            values = " ".join(f"{n:#x}" for n in data[pos:pos+16])
+            self.log.append(f"set memory {space} {start+pos:#x} {values}")
+
+    def check(self, space, start, data):
+        for i, b in enumerate(data):
+            expr = f"{space}[{start+i:#x}]"
+            self.log.append("expression /X " + expr)
+            self.expected.append((self.runs, expr, b))
+
+    def run(self, start, stop):
+        self.runs += 1
+        self.log.append(f"run {start:#x} {stop:#x}")
+        self.check("sfr", 0x81, [0xd4])
+
+    def setup(self, port, pkt, response):
+        self.write("iram", 1, [0xa1, 0, 0xfe, 2*port, 0])
+        self.write("xram", 0x0100, bytes.fromhex(pkt))
+        self.run(self.names["setup_entry"], {254: 0xff28, 255: 0x67e7}.get(response, 0x7efd))
+        if response == 254:
+            self.check("iram", 1, [0xa1, 0, 0xfe, 2*port, 0])
+        elif response == 255:
+            self.check("iram", 6, [2*port, 0])
+        else:
+            self.check("iram", 3, [port, 0, response, 0x17, 0])
+
+    def exercise(self):
+        self.write("sfr", 0x81, [0xd4])
+        self.write("iram", 0x1f, [0xa1])
+        self.log.append("fill xram 0x1700 0x17ff 0")
+        self.log.append("fill xram 0xfc00 0xfeff 0")
+        self.write("xram", 0x17e0, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66])
+        for bank in (0xfc01, 0xfe01):
+            self.write("xram", bank, [0x82])
+        code = read_hex("active.ihx")
+        cfg = self.names["ncm_config"]
+        params = self.names["params"]
+        size = [code[params+4], code[params+5], 0, 0]
+        self.write("xram", 0x168, bytes(4))
+        self.write("xram", 0x267, bytes(4))
+        for p in (0, 1):
+            self.setup(p, "80 06 00 01 00 00 12 00", 254)
+            self.setup(p, "c0 f7 06 7b 00 e0 08 00", 254)
+            self.setup(p, "80 06 00 02 00 00 09 00", 9)
+            self.setup(p, "80 06 00 02 00 00 ff 00", 112)
+            self.check("xram", 0x1700, [code[cfg+i] for i in range(112)])
+            self.setup(p, "80 06 04 03 09 04 ff 00", 26)
+            self.check("xram", 0x1700, bytes([26, 3])+f"12223344556{6+p}".encode("utf-16le"))
+            self.setup(p, "00 09 01 00 00 00 00 00", 254)
+            self.setup(p, "a1 80 00 00 00 00 1c 00", 28)
+            self.check("xram", 0x1700, [28, 0, 1, 0, *size])
+            self.setup(p, "21 84 00 00 00 00 00 00", 0)
+            self.setup(p, "21 84 01 00 00 00 00 00", 255)
+            self.setup(p, "21 86 00 00 00 00 04 00", 255)
+            self.write("xram", [0x168, 0x267][p], size)
+            self.setup(p, "21 86 00 00 00 00 04 00", 0)
+            self.setup(p, "01 0b 00 00 01 00 00 00", 0)
+            self.setup(p, "01 0b 01 00 01 00 00 00", 0)
+            self.setup(p, "81 0a 00 00 01 00 01 00", 1)
+            self.check("xram", 0x1700, [1])
+            self.setup(p, "81 06 00 22 04 00 ff 00", 255)
+        for i, pkt in enumerate(["a1 2a 00 00 00 00 08 00", "00 f9 02 95 00 f9 02 95",
+                                 "a1 00 01 00 00 00 00 00"]):
+            self.run(self.names["poll_entry"], 0x42f0)
+            for src in (0x1000, 0x1400):
+                self.check("xram", src, bytes.fromhex(pkt))
+            self.check("xram", 0x17e8, [i+1, i+1, 1])
+        self.write("iram", 7, [9])
+        dest = self.names["event_entry"]
+        self.write("rom", 0x500, [0x12, dest >> 8, dest & 255])
+        self.run(0x500, 0x503)
+        self.run(self.names["poll_entry"], 0x42f0)
+        self.check("xram", 0x1000, bytes.fromhex("a1 00 00 00 00 00 00 00"))
+        self.check("xram", 0x17ea, [0])
+        for i, area in enumerate(regions().values()):
+            count = area.stop - area.start
+            data = bytes((0x91 + j*71 + i) % 256 for j in range(count))
+            self.write("xram", 0x1600, data)
+            self.write("xram", area.start - 1, bytes([0xab])*(count+2))
+            self.write("xram", 0x17ef, [i, 0xc1])
+            self.write("sfr", 0x87, [0x40])
+            self.run(0xf2a0, 0xf3b9)
+            self.check("sfr", 0x87, [0x40])
+            self.check("xram", 0x17f0, [0xd1])
+            self.check("xram", area.start-1, bytes([0xab])+data+bytes([0xab]))
+        self.write("xram", 0x17ef, [len(regions()), 0xc1])
+        self.run(0xf2a0, 0xf3b9)
+        self.check("xram", 0x17f0, [0xd3])
+
+    def execute(self, sim):
+        Path("adapter.cmd").write_text("\n".join(self.log) + "\n")
+        result = sp.run([sim, "-q", "-t", "52", "-c", "-", "active.ihx"],
+                        input='exec "adapter.cmd"\nquit\n', capture_output=True,
+                        text=True, timeout=15, check=True)
+        Path("adapter.log").write_text(result.stdout + result.stderr)
+        values = re.findall(r"^0x([0-9a-fA-F]+)\s*$", result.stdout, re.M)
+        for (run, expr, want), got in zip(self.expected, values):
+            require(want == int(got, 16), f"run {run} {expr} expected {want:#x} read 0x{got}")
+        require(len(self.expected) == len(values), f"unexpected simulator output ({len(values)} checks)")
+        print(f"{self.runs} adapter scenarios, {len(values)} register and byte checks passed")
+
+
+if __name__ == "__main__":
+    test = Sim()
+    test.exercise()
+    test.execute(sys.argv[1])
