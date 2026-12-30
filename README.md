@@ -12,7 +12,8 @@ There is an unresolved hardware failure. After many firmware switches and diagno
 |---|---|---|
 | Git tag `bench-irq8` | On-chip mask ROM and resident V9b lab patch | Physical dual-controller loopback. Two separate 8-byte speed packets. |
 | `make image` | Same ROM and V9b, with a guarded host-side installer | Current C control path, single 16-byte speed packet. Tested with native mocks, 8051 simulation and Linux USB/IP. Physical retest pending. |
-| `make standalone` | Mask ROM entry points only | Independent C code and jump table. Runs against the captured mask ROM in simulation and with a Linux guest. No V9b request or firmware update endpoint. No physical test or flash installer. |
+| `make large-sim` | Separate V9b lab build with 60 KiB blocks | Both Linux guests sent full blocks with host tuning. Physical speed and reliability are unknown. |
+| `make standalone` | Mask ROM entry points and the board's original settings | Independent C code and jump table. Runs against the captured mask ROM in simulation and with a Linux guest. No V9b request or firmware update endpoint. No physical test or flash installer. |
 
 The sparse Intel HEX files in `build/` are **not flash images**. No vendor firmware, bootloader or proprietary application is distributed. The [MIT license](LICENSE) covers this project's code.
 
@@ -28,8 +29,18 @@ make size sim adapter-sim standalone-sim loader-test
 - `test` runs native control and hardware-register tests. `wire` only compiles the separate raw transport tester.
 - `size` and `sim` measure and execute a small-model unit test. The actual firmware uses the large memory model. `adapter-sim` and `standalone-sim` build and run those linked 8051 programs.
 - `loader-test` tests interrupted installation, restoration and identity checks with a simulated cable.
+- `make vm-test-large` tests the optional 60 KiB setting, including 61,440-byte transfers in both directions. Run it on the same host as the other guest tests.
 - `make vm-test` or `make vm-test-standalone` boots a diskless Linux guest with a pair of simulated SuperSpeed ports. Linux sends requests to the linked 8051 firmware in uCsim. The guest checks driver binding, link state, scoped IPv6, UDP, TCP, reconnects and jumbo frames. This test needs a local x86-64 kernel and userspace matching [tests/vm.py](tests/vm.py), including QEMU, bsdcpio, iproute2, ethtool, ping and the vhci_hcd and cdc_ncm modules. Set `TEST_KERNEL` to an installed release to test a different kernel.
-- With the owner's known 64 KiB CODE capture, `make rom-sim rom-soak vm-test-rom V9B=/absolute/path/to/lab-code.bin` also exercises mask-ROM startup, concurrent EP0 requests, timer interrupts and Linux enumeration through the ROM. The soak runs 131,072 reads by default. All merged images live in temporary directories. See [test boundaries](docs/design.md).
+- With the owner's known 64 KiB CODE capture, `make rom-sim rom-soak vm-test-rom V9B=/absolute/path/to/lab-code.bin` also exercises mask-ROM startup, concurrent EP0 requests, timer interrupts and Linux enumeration through the ROM. The soak runs 131,072 reads by default. Supply `TEST_BOARD=/absolute/path/to/nor-16m.bin` to exercise this cable's original settings and serial in the SPI model. Otherwise the tests use a synthetic board. See [test boundaries](docs/design.md).
+
+## Standalone patch for offline testing
+
+```sh
+make standalone-sim
+python3 -B tools/standalone.py /path/to/owner-backup.bin build/standalone/unit.bin
+```
+
+This writes a new 8 KiB simulator input file. The tool reads just the first 512 bytes of the owner's saved NOR to check the board layout and derive the six-byte seed from the serial. No external patch code, factory strings or virtual disk contents go into the output. The backup and generated files should stay private. This file is only the patch region. Do not write it to the cable. The standalone design still needs physical validation and independent recovery.
 
 The shared [strict C workflow](.github/workflows/ci.yml) checks formatting, GCC diagnostics and static analysis, Clang with ASan and UBSan, and SDCC plus simulator tests. Its provider revision is pinned to a local commit in `codeandsolder/ci-workflows` and must be published before GitHub can fetch it.
 

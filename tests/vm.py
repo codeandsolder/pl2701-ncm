@@ -46,15 +46,17 @@ def prepare(root):
         for path in (stdlib / "lib-dynload").glob(name + ".*.so"):
             program(root, path)
     program(root, Path(shutil.which(sys.argv[1]) or sys.argv[1]), "s51")
-    standalone = len(sys.argv) > 2 and sys.argv[2] == "standalone"
-    build = ROOT / "build" / ("standalone" if standalone else ".")
+    variant = sys.argv[2] if len(sys.argv) > 2 else "."
+    if variant not in (".", "standalone", "large"):
+        sys.exit("unknown firmware variant")
+    build = ROOT / "build" / variant
     if len(sys.argv) > 3:
         prepare_rom(root, build, sys.argv[3])
     else:
         put(root, build / "active.ihx", "active.ihx")
     put(root, build / "active.map", "active.map")
-    if standalone:
-        (root / "standalone").touch()
+    if variant != ".":
+        (root / variant).touch()
     put(root, ROOT / "tests/controller.py", "controller.py")
     for script in ("fixture", "autolink", "check", "bench"):
         put(root, ROOT / "tools" / (script + ".py"), script + ".py")

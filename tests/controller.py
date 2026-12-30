@@ -74,10 +74,13 @@ class Controller:
 
     def bus_event(self, event):
         if self.rom:
-            # Invoke the actual event gate as if called from the ROM main loop.
-            at, _ = self.invoke([*write("iram", 7, [event]), *write("sfr", 0x81, [0xd6]),
-                                 *write("iram", 0xd5, [0xfe, 0xb7])], 0xe076)
-            require(at == 0xb7fe, "ROM event failed")
+            # USB event 1 drives the ROM through controller reset and the
+            # main loop, where it dispatches event 2 or 9 to the firmware.
+            require(event in (2, 9), "invalid controller reset")
+            p = 1 if event == 9 else 0
+            self.iteration([*write("xram", 0xfd2f + p*0x200, [0]),
+                            *write("xram", 0xfc0a + p*0x200, [1]),
+                            f"set bit IE{p} 1", "run 0xdf00 0xdf08"])
             return
         at, _ = self.invoke(write("iram", 7, [event]), 0x500)
         require(at == 0x503, "unexpected return from event callback")
@@ -88,7 +91,7 @@ class Controller:
     def iteration(self, before, extra=()):
         for addr in (0xfc01, 0xfe01, 0xfc8e, 0xfe8e):
             before.extend(write("xram", addr, [self.x[addr]]))
-        results = [(0x17e8, 2), (0x1000, 16), (0x1400, 16), (0xfd50, 3)]
+        results = [(0x17e8, 3), (0x1000, 16), (0x1400, 16), (0xfd50, 3)]
         outputs = [e for addr, count in results for e in read("xram", addr, count)]
         prev = self.x[0x17e8:0x17ea]
         at, data = self.invoke(before, 0xb7f8 if self.rom else self.gates["poll"], [*outputs, *extra])

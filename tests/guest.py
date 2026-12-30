@@ -102,15 +102,22 @@ class Bridge:
                     side.reply(seq, bytes(x[src:src+size]))
                     side.count = count
                     x[busy] = 0
+        if not self.fw.x[0x17ea]:
+            return
         for p, side in enumerate(self.sides):
             if side is None:
                 continue
             peer = self.sides[1-p]
             while peer and side.out and peer.rx:
-                seq, data = side.out.popleft()
+                seq, data, zlp = side.out.popleft()
                 dst, capacity = peer.rx.popleft()
                 require(len(data) <= capacity, "oversize forwarded NTB")
+                # The model forwards one NTB per URB. A smaller transfer
+                # ending in a full packet must have an explicit terminator.
+                require(len(data) == capacity or len(data) % 1024 or zlp,
+                        "no short packet or ZLP before end of receive buffer")
                 side.frames += check_block(data, self.fw.limits, self.fw.segment)
+                side.biggest = max(side.biggest, len(data))
                 peer.reply(dst, data)
                 side.reply(seq, actual=len(data))
                 side.blocks += 1
@@ -120,7 +127,7 @@ class Side:
     def __init__(self, bridge, p, vport):
         self.bridge, self.p, self.vport = bridge, p, vport
         self.irq, self.rx, self.out = deque(), deque(), deque()
-        self.blocks = self.frames = 0
+        self.blocks = self.frames = self.biggest = 0
         self.closing = False
         with bridge.lock:
             bridge.fw.bus_event(9 if p else 2)
@@ -156,7 +163,7 @@ class Side:
         self.sock.sendall(struct.pack("!II12xiI20x", 3, seq, status, size) + data)
 
     def packet(self, head, data):
-        cmd, seq, _, direction, ep, _, length = struct.unpack_from("!7I", head)
+        cmd, seq, _, direction, ep, flags, length = struct.unpack_from("!7I", head)
         if cmd == 2:
             target = struct.unpack_from("!I", head, 20)[0]
             status = 0
@@ -181,7 +188,7 @@ class Side:
         elif (ep, direction) == (1, 1):
             self.irq.append((seq, length))
         elif (ep, direction) == (8, 0):
-            self.out.append((seq, data))
+            self.out.append((seq, data, bool(flags & 0x40)))  # URB_ZERO_PACKET
         else:
             raise RuntimeError(f"unknown endpoint {ep} {direction}")
 
@@ -221,28 +228,41 @@ def main():
     bridge = Bridge()
     interfaces = Path("/sys/class/net")
     ifaces = [None, None]
+    configs = [None, None]
     names = ["left", "right"]
     macs = []
     for name in names:
         command("ip", "netns", "add", name)
         command("ip", "-n", name, "link", "set", "lo", "up")
 
-    def attach(p):
+    def bind(p):
         name = names[p]
-        Side(bridge, p, vports[p])
         wait_for(bridge, lambda: any(interfaces.glob("usb*")))
         iface, = [d.name for d in interfaces.glob("usb*")]
         ifaces[p] = iface
         dev = interfaces/iface
         driver = (dev/"device/driver").resolve().name
+        configs[p] = (dev/"device").resolve().parent / "bConfigurationValue"
+        require("vhci_hcd.0" in configs[p].parts, "only operate on guest ports")
         mac = (dev/"address").read_text().strip()
         print(name, iface, driver, mac)
         require(driver == "cdc_ncm", "missing NCM")
+        if Path("/large").exists():
+            directory = dev / "cdc_ncm"
+            rx = int((directory/"rx_max").read_text())
+            print("Host NTB limits", rx, int((directory/"tx_max").read_text()))
+            require(rx == 61440, "host did not retain the fixed NTB receive limit")
+            (directory/"tx_max").write_text("61440")
+            require(int((directory/"tx_max").read_text()) == rx, "could not set tx_max")
         if len(macs) == p:
             macs.append(mac)
         require(macs[p] == mac, "unstable MAC")
         command("ip", "link", "set", iface, "netns", name)
         command("ip", "-n", name, "link", "set", iface, "up")
+
+    def attach(p):
+        Side(bridge, p, vports[p])
+        bind(p)
 
     def carrier(p):
         return "LOWER_UP" in command("ip", "-n", names[p], "-o", "link", "show", "dev", ifaces[p])
@@ -265,6 +285,18 @@ def main():
         require("Speed: 2500Mb/s" in command(*ns(names[p], "ethtool", ifaces[p])), "missing speed event")
         addresses(p)
     traffic(names, ifaces, 1500, 2**20)
+    for p in (1, 0):
+        # A configured device can lose its data alternate setting without
+        # a physical disconnect. Send real SET_CONFIGURATIONs through Linux.
+        configs[p].write_text("0")
+        wait_for(bridge, lambda: not carrier(1-p))
+        require(not bridge.fw.x[0x17ea], "stale link after unconfigure")
+        configs[p].write_text("1")
+        bind(p)
+        addresses(p)
+        wait_for(bridge, connected)
+        traffic(names, ifaces, 1500, 2**19)
+        print("Reconfigured", names[p])
     for p in (0, 1):
         bridge.sides[p].disconnect()
         wait_for(bridge, lambda: not carrier(1-p))
@@ -274,11 +306,16 @@ def main():
         wait_for(bridge, connected)
         traffic(names, ifaces, 1500, 2**19)
         print("Reconnected", names[p])
-    for name, iface in zip(names, ifaces):
-        command("ip", "-n", name, "link", "set", iface, "mtu", "7500")
-    traffic(names, ifaces, 7500, 2**20)
+    for mtu in (7500, 7628, bridge.fw.segment-14):
+        for name, iface in zip(names, ifaces):
+            command("ip", "-n", name, "link", "set", iface, "mtu", str(mtu))
+        traffic(names, ifaces, mtu, 2**20)
+        print("Verified MTU", mtu)
     print("Forwarded NTBs", [s.blocks for s in bridge.sides])
     print("Checked Ethernet frames", [s.frames for s in bridge.sides])
+    print("Maximum NTB sizes", [s.biggest for s in bridge.sides])
+    if Path("/large").exists():
+        require(all(s.biggest > 16384 for s in bridge.sides), "large transfers were not exercised")
     require(not bridge.error, "bridge failed")
     for side in tuple(bridge.sides):
         side.disconnect()

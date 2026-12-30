@@ -5,8 +5,8 @@ from pathlib import Path
 import time
 from ports import cycle, preflight, detach
 
-from fixture import PATHS, SERIAL_HASH, device, exclusive, require
-from image import build_image, ljmp, regions, symbols
+from fixture import PATHS, SERIAL_HASH, USB, device, exclusive, require
+from image import build_image, ljmp, mac, regions, symbols
 from lab import BUILD, OVERLAY, PATCH_SHA256, pair, reference
 
 SLOTS = regions()
@@ -31,10 +31,17 @@ def commit(port, name, old, new):
     print(f"{port.path} verified {name} ({len(new)} bytes)", flush=True)
 
 
-def check_image(ports, image):
+def check_image(ports, image, directory=None):
+    # Use the read-only page request only after identifying the linked
+    # verifier and setup gate through the original 8-byte channel.
+    code = symbols(directory / "active.map") if directory is not None else {}
+    pages = "readback" in code
     for port in ports:
         port.state()
-        port.verify(0xe000, image[0xe000:])
+        if pages:
+            for address in (SLOTS["SETUP"].start, code["setup_entry"], code["handle_setup"], code["readback"]):
+                port.verify(address, image[address:address+8])
+        port.verify(0xe000, image[0xe000:], pages=pages)
         print(f"{port.path} verified 8192 CODE bytes", flush=True)
 
 
@@ -99,7 +106,41 @@ def install(ports, original, image, directory):
     change(p, "SETUP", original, image)
     commit(p, "DISPATCH", SKIP_CLASS, image[area])
     change(p, "MAIN", original, image)
-    check_image(ports, image)
+    check_image(ports, image, directory)
+    descriptors(ports, image, directory)
+
+
+def parameter_region(old, image, previous, directory):
+    """Only allow rate experiments that change one NCM parameter table."""
+    first, last = (symbols(d / "active.map") for d in (previous, directory))
+    if "readback" not in first or first != last or old == image:
+        return None
+    addr = first["params"]
+    allowed = {addr+i for i in (4, 5, 16, 17, 26)}
+    differences = {i for i, (a, b) in enumerate(zip(old, image, strict=True)) if a != b}
+    if not differences <= allowed:
+        return None
+    for version in (old, image):
+        table = version[addr:addr+28]
+        if (table[:4] != bytes([28, 0, 1, 0]) or table[4:14] != table[16:26]
+                or not 1 <= table[26] <= 40 or table[27]):
+            return None
+    return next((name for name in DATA if SLOTS[name].start <= addr and
+                 addr+28 <= SLOTS[name].stop), None)
+
+
+def switch(ports, original, old, image, previous, directory):
+    name = parameter_region(old, image, previous, directory)
+    if name is None:
+        restore(ports, original, old, previous)
+        install(ports, original, image, directory)
+        return
+    # One verified commit in the loader with interrupts masked. Code, active
+    # hooks, MACs, FIFO allocation and the loader stay identical throughout.
+    check_image(ports, old, previous)
+    quiesce(ports)
+    change(ports[0], name, old, image)
+    check_image(ports, image, directory)
     descriptors(ports, image, directory)
 
 
@@ -115,7 +156,30 @@ def descriptors(ports, image, directory):
         require(len(mac) == 26 and mac[:2] == bytes([26, 3]), f"bad MAC string {mac!r}")
         macs.append(mac[2:].decode("utf-16le"))
         print(f"{port.path} NCM descriptors verified, MAC {macs[-1]}", flush=True)
-    require(len(set(macs)) == len(ports), "duplicate MAC")
+    valid_macs(macs)
+
+
+def valid_macs(macs):
+    seed = bytes.fromhex(SERIAL_HASH)[:6]
+    expected = {mac(seed, port) for port in (0, 1)}
+    require(len(set(macs)) == len(macs) and set(macs) <= expected,
+            "unexpected or duplicate station address")
+
+
+def check_binding(ports, image, directory):
+    """Verify what Linux actually enumerated after switching configurations."""
+    start = symbols(directory / "active.map")["ncm_config"]
+    expected = image[start:start+112]
+    for port in ports:
+        path = port.path
+        current = (device(path) / "descriptors").read_bytes()
+        require(current[18:] == expected, f"{path} cached USB configuration is stale")
+        interfaces = set(USB.glob(f"{path}:1.*"))
+        control = USB / f"{path}:1.0"
+        require(interfaces == {control, USB / f"{path}:1.1"}, f"unexpected interfaces on {path}")
+        require((control / "driver").resolve().name == "cdc_ncm", f"{path} missing Linux cdc_ncm")
+        iface, = (control / "net").iterdir()
+        print(f"{path} bound cdc_ncm on {iface.name}", flush=True)
 
 
 def stock_partition(port):
@@ -177,8 +241,8 @@ def recover(ports, original, image):
     restore(ports, original, observed)
 
 
-def restore(ports, original, image):
-    check_image(ports, image)
+def restore(ports, original, image, directory=None):
+    check_image(ports, image, directory)
     quiesce(ports)
     p = ports[0]
     if image == original:
@@ -228,7 +292,7 @@ def main():
         return
     image = build_image(original, opt.build)
     if opt.action == "check":
-        check_image(ports, image)
+        check_image(ports, image, opt.build)
         return
     if opt.action == "probe":
         probe(ports, original, image)
@@ -236,13 +300,13 @@ def main():
     if opt.action == "switch":
         require(opt.previous is not None, "switch needs --previous")
         old = build_image(original, opt.previous)
-        restore(ports, original, old)
-    if opt.action in ("install", "switch"):
+        switch(ports, original, old, image, opt.previous, opt.build)
+    elif opt.action == "install":
         install(ports, original, image, opt.build)
     elif opt.action == "recover":
         recover(ports, original, image)
     elif opt.action == "restore":
-        restore(ports, original, image)
+        restore(ports, original, image, opt.build)
     elif opt.action == "cycle":
         check_image(ports, image)
         if opt.port:
@@ -251,7 +315,12 @@ def main():
     for port in ports:
         usb.util.dispose_resources(port.usb)
     reenumerate(paths)
-    check_image(pair(paths), original if opt.action in ("restore", "recover") else image)
+    if opt.action in ("restore", "recover"):
+        check_image(pair(paths), original)
+    else:
+        active = pair(paths)
+        check_binding(active, image, opt.build)
+        check_image(active, image, opt.build)
 
 
 if __name__ == "__main__":

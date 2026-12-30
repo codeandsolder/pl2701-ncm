@@ -16,7 +16,11 @@ volatile uint8_t *register_address(int addr);
 extern XDATA uint8_t pending[2];
 
 void load_region(void);
+uint8_t readback(void);
 void provision(void);
+#ifdef STANDALONE
+void reset_controller(void);
+#endif
 uint8_t get_descriptor(uint8_t port);
 uint8_t handle_setup(uint8_t port);
 void bus_event(uint8_t event);

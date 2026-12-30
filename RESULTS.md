@@ -10,7 +10,7 @@ The reference is the RNDIS interface of the already installed V9b diagnostic ima
 
 - One warm-up second was omitted, then 4 to 6 measured seconds per trial. Runs with three directions rotated their order. Duplex is simultaneous receiver goodput in both directions. Each row in [trials.csv](results/trials.csv) is a timed trial. The report checks total received bytes divided by the common receive interval.
 - The idle sample is 20 pings at 50 ms intervals before each series. Loaded ICMP ran at approximately 20 Hz. Interface counters and estimated host busy cores cover the entire run including warm-up. CPU use includes unrelated processes. Framing is the driver's aggregate transmit overhead divided by interface bytes plus overhead.
-- [tools/bench.py](tools/bench.py) records local JSON lines, including per-second intervals. [tools/report.py](tools/report.py) regenerates the data table without host addresses. Old runs with no sysfs profile record have blank configuration columns.
+- [tools/bench.py](tools/bench.py) records local JSON lines, including per-second intervals. [tools/report.py](tools/report.py) regenerates the data table without host addresses. Old runs with no sysfs profile record have blank configuration columns. The forward and reverse columns divide each receiver's bytes by the same elapsed time as the total.
 
 ## Physical hardware
 
@@ -48,6 +48,8 @@ A subsequent 15360 / 10 / 8 run returned 4.599 duplex and 2.434 forward. EP0 was
 
 A 15 KiB block fits ten full-size frames and room for NCM bookkeeping, with much less zero padding than 16 KiB. Measured framing overhead fell from about 7.2% on the initial duplex profile to 2.5% with 12 datagrams. The small matched comparison at 20 datagrams gave no evidence of a benefit from a larger FIFO on its own. See [Linux cdc_ncm framing and padding](https://codebrowser.dev/linux/linux/drivers/net/usb/cdc_ncm.c.html).
 
+The 12-frame runs averaged 10.35 and 10.43 Ethernet frames per transmitted block. In 85% and 81% of blocks the next frame did not fit. The frame count limit accounted for virtually all remaining flushes. Including the warm-up, driver TX bytes plus reported framing overhead imply about 4.97 and 4.99 Gbit/s of NCM traffic. These estimates use the complete iperf interval duration, so they include sampling skew at the counter boundaries. USB link-layer overhead is outside the counters. Earlier raw tests reached about 5.32 Gbit/s aggregate on these controllers with much larger transfers. The 10 Gbit/s sum of the two signaling rates is not an achievable TCP rate.
+
 ### Optional Linux settings
 
 On the first image, disabling padding via `min_tx_pkt=65535` yielded 4.604 Gbit/s in one duplex run. The smaller NTB achieved similar throughput without changing host settings. Experiments with `tx_timer_usecs` also used the first 16 KiB image. Each setting had one 4 s duplex and one 4 s forward run.
@@ -77,6 +79,10 @@ The physical benchmark reference is the local tag `bench-irq8`. Building with SD
 
 ## Simulation and driver tests
 
-The standalone firmware ran with the captured mask ROM in uCsim. In an isolated QEMU guest both Linux 7.3.1-1-cachyos and 6.18.55-2-cachyos-lts bound the unmodified `cdc_ncm` driver on both simulated SuperSpeed ports. The guest exercised the real 8051 USB interrupt vectors, EP0 dispatch and C code. The bridge model checked the NTH16, NDP16, payload alignment and frame bounds on transfers in both directions. Each kernel passed automatic IPv6 link-local pings, speed and carrier checks, bidirectional TCP payload comparisons, UDP echoes through full MTU, reconnects at each end with stable MACs and MTU 7500 traffic.
+The standalone firmware ran with the captured mask ROM in uCsim. In an isolated QEMU guest both Linux 7.3.1-1-cachyos and 6.18.55-2-cachyos-lts bound the unmodified `cdc_ncm` driver on both simulated SuperSpeed ports. The guest exercised the real 8051 USB interrupt vectors, EP0 dispatch and C code. The bridge model checked the NTH16, NDP16, payload alignment, frame bounds and short packet termination on transfers in both directions. Each kernel passed automatic IPv6 link-local pings, speed and carrier checks, bidirectional TCP payload comparisons, UDP echoes through full MTU, configuration changes and reconnects at each end with stable MACs. Both kernels passed MTUs 1500, 7500, 7628 and 8178.
+
+The ROM startup test used the first 512 bytes of the owner's saved board image. It verified all 82 SPI reads before the patch transfer, including both tables of 18 register settings, and the DMA request for 8 KiB from offset 0200 into E000. The per-cable seed computed from the backup matched the live serial. With those settings the maximum observed stack pointer was EBh, starting at D4h. The test models the hardware's response to the SPI commands.
 
 The V9b 10-datagram build active at the time of the hardware failure and the new 16-byte interrupt build each passed an additional 131,072 simulated diagnostic reads. The test fired both USB interrupts together and ran the timer ISR during the test. Every returned byte matched CODE. No failure was reproduced. Real USB timing, DMA, controller state, power and physical resets remain outside the model. These results establish neither a fix for the physical timeout nor a sustained throughput figure. See [the design and test boundaries](docs/design.md).
+
+An optional 60 KiB / 40-frame build passed the guest tests on both kernels. Both directions produced full 61,440-byte transfers after adjusting the driver TX limit. Individual LTS guest runs at jumbo MTU counted a host TX drop with both 60 KiB and 15 KiB / 12-frame firmware despite exact application payload comparisons. No guest speed is used as a physical measurement.

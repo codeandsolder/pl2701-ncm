@@ -16,10 +16,13 @@ The ROM reset path clears XDATA, installs 80 default long jumps, loads any SPI p
 | E031 | Poll carrier and service pending interrupts, then jump to ROM 42F0 for both controllers. |
 | E067 | Handle network setup. Hand remaining standard requests back to the original USB stack. |
 | E076 | Handle port resets, skipping the factory class dispatch. |
+| E0E5 | In standalone mode save the reset event bits around the ROM controller initialization call. The default routine clears the port's entire event byte. V9b already preserves the reset events. |
 
-In the standalone model E01F, E022, E025 and E0A3 skip legacy class registration. [standalone.py](../tools/standalone.py) builds the jump table from ROM entry addresses, with no executable bytes from either existing external patch. It creates an in-memory simulation input. The first 16 bytes, jump table and four-byte trailer account for 260 bytes of the 8 KiB. An additional six bytes hold the seed. The standalone build currently has no update mechanism. It must remain a simulation experiment until device initialization, a programming path and independent recovery have been tested.
+In the standalone model E01F, E022, E025 and E0A3 skip legacy class registration. [standalone.py](../tools/standalone.py) builds the jump table from ROM entry addresses, with no executable bytes from either existing external patch. The first 16 bytes, jump table and four-byte trailer account for 260 bytes of the 8 KiB. An additional six bytes hold the seed. The standalone build currently has no update mechanism. It must remain a simulation experiment until device initialization, a programming path and independent recovery have been tested.
 
 The lab build changes only [named CODE regions](../firmware/regions.def) and V9b's mutable F200–F38F overlay. The loader masks interrupts and temporarily sets PCON.4 to copy staged bytes to patch RAM. Its region table is checked against the host at link time. Each replacement is at most 255 bytes. Dispatch is quiesced before repurposing the legacy class code. The loader retains V9b's original EP0 diagnostics. These operations are specific to the lab image and unsuitable for untrusted hosts.
+
+The current lab build also handles a read-only 64-byte page request for the active patch. The host checks the setup gate and the verifier through V9b before using this faster path. The original preimage, staging and recovery checks continue to use V9b. Each full check of the new active image takes 128 page requests plus four identification reads per end, compared with 1,024 small reads. Both ports still verify the complete 8 KiB. No page request is present in the standalone variant.
 
 ## C, memory and calling conventions
 
@@ -28,10 +31,10 @@ SDCC uses large-model storage so additional variables go into XDATA. [link.py](.
 | SDCC 4.6.0 #16555 | Linked CODE incl. constants | XDATA allocated by linker |
 |---|---:|---:|
 | Measured lab revision, `bench-irq8` | 2,116 B | 134 B |
-| Current lab revision | 2,124 B | 133 B |
-| Standalone model | 2,165 B | 132 B |
+| Current lab revision | 2,233 B | 133 B |
+| Standalone model | 2,189 B | 134 B |
 
-Lab sizes exclude the three new three-byte jumps. The standalone count excludes the boot metadata and jump table. Sizes also exclude fixed-address scratch, hardware buffers and ROM stack usage. In the Ubuntu 24.04 SDCC 4.2 build the current lab and standalone code use 2,258 and 2,299 bytes respectively.
+Lab sizes exclude the three new three-byte jumps. The standalone count excludes the boot metadata and jump table. Sizes also exclude fixed-address scratch, hardware buffers and ROM stack usage. In the Ubuntu 24.04 SDCC 4.2 build the current lab and standalone code use 2,370 and 2,323 bytes respectively.
 
 [abi.asm](../firmware/abi.asm) is a small shim, 86 bytes in the lab and 62 bytes standalone. R4 carries the ROM's controller offset (0 for FC, 2 for FE). R7 carries the event. SDCC takes a byte in DPL. The ROM send routine at 7EFD takes a port in R3, a length in R4:R5 and an XDATA address in R6:R7. STALL goes to 67E7. In the lab only, the V9b diagnostic request takes a direct branch before any C code. The remaining firmware is C.
 
@@ -49,16 +52,16 @@ Lab sizes exclude the three new three-byte jumps. The standalone count excludes 
 ## Network behavior
 
 - Configuration 1 contains a CDC-NCM communications interface and a data interface with alt 0 and alt 1. Bulk OUT 08 arrives as IN 89 at the peer. Interrupt IN 81 reports speed and carrier. The nominal speed of 2.5 Gbit/s in each direction is a link hint.
-- The two sides use NTB16, no CRC or optional controls, equal receive and transmit maxima, four-byte alignment, 15,360-byte blocks and up to 12 frames. Requests for an incompatible receive limit stall. The firmware cannot repack a block to fit a smaller peer. Use identical MTUs on both hosts.
+- The default uses NTB16, no CRC or optional controls, equal receive and transmit maxima, four-byte alignment, 15,360-byte blocks and up to 12 frames. Requests for an incompatible receive limit stall. The firmware cannot repack a block to fit a smaller peer. Use identical MTUs on both hosts.
 - A full 1500-byte IP packet takes 1,514 bytes with Ethernet headers. With Linux's 72 bytes of NTH16 and reserved NDP16 space, ten aligned full frames fit in 15 KiB. This reduces padding versus the original 16 KiB experiment. The maximum segment of 8,192 bytes permits up to MTU 8,178 where the host supports it.
 - Both data interfaces must be at alt 1 and both speed fields must be 2 for carrier. On a transition the firmware resets both FIFO directions and selects the measured primary allocation. On reset or physical speed loss it clears the affected alternate setting. DMA work for the interrupt endpoint is bounded and retried on later iterations.
-- The MAC seed comes from the development cable's serial hash when using the lab loader. The standalone simulation uses a fixed test seed. Replace that with per-unit provisioning in any future production design.
+- The MAC seed is the first six bytes of SHA-256 of the USB serial in ASCII. The lab loader uses the pinned serial hash. The standalone packer reads the serial string from the board header. Synthetic tests use a fixed seed. The firmware sets the locally administered bit, clears the multicast bit and assigns the last bit to the controller number.
 
 ## Verification levels
 
 1. Native tests exercise the common C code with an XDATA model, including stalled DMA, delayed notifications, invalid setup packets, reset and bounded patch writes. The Python loader tests interrupt install and recovery at transaction boundaries.
 2. uCsim executes the actual SDCC-linked instructions. Basic tests inspect ROM handoff registers, notification DMA lengths and staging boundaries. The physical mapping of PCON.4 is outside this simulator.
-3. `rom-sim` adds the owner's mask ROM. It runs reset, default gates, timer initialization, both controller setups, post-load validation, initialization and the main loop. Startup scenarios use the simulator's external interrupts for EP0 setup and OUT events. External flash detection and SPI transfers are skipped. DMA, FIFO status and speed are memory models. Only the V9b tests include its patch.
+3. `rom-sim` adds the owner's mask ROM. It runs reset, default gates, timer initialization, controller setup, SPI detection, patch loading, post-load validation, initialization and the main loop. The simulator models the SD presence pin and the SPI controller's data and completion registers. With `TEST_BOARD` the ROM reads the original settings and the two 18-entry PHY tables from the saved board header. The test checks the SPI command, source, destination and length, supplies the 8 KiB DMA result and resumes execution. The PHY, DMA, FIFO state and link speed are memory models. Only the V9b tests include its patch. USB setup and OUT events use simulated external interrupts.
 4. `rom-soak` inserts an emulator-only C harness into the unused bank window. It raises simultaneous USB interrupts, verifies 8 bytes of CODE on each port per iteration and checks the return status, selector, stack and carrier. The two ports traverse the patch in opposite orders. No commands go to the physical device.
 5. The QEMU tests run stock Linux `cdc_ncm` in a diskless guest, using USB/IP only inside that guest. The usual driver handles both ports and generates actual NCM blocks. The harness checks the block headers, per-frame offsets and lengths, alignment, overlaps and negotiated limits before forwarding. The basic guests supply ROM standard replies in Python. `vm-test-rom` executes the standalone build with the captured mask ROM and models control-transfer boundaries. Guest tests measure correctness only. The physical USB PHY, xHCI scheduler and FIFO service times are absent.
 6. [Physical measurements](../RESULTS.md) use the actual hardware. The test guest cannot establish long-term reliability or performance on a real cable.

@@ -1,5 +1,13 @@
 CFLAGS ?= -std=c17 -O2 -Wall -Wextra -Werror
+# Linking includes post-link checks. Do not retain a failed target if SDCC
+# emitted an IHX before one of those checks failed.
+.DELETE_ON_ERROR:
+
 SDCCFLAGS ?= --std-c11 --Werror
+ifneq ($(TEST_BOARD),)
+override TEST_BOARD := $(abspath $(TEST_BOARD))
+export TEST_BOARD
+endif
 LOCAL := $(abspath build/compiler/usr/bin)
 SDCC ?= $(if $(wildcard $(LOCAL)/sdcc),$(LOCAL)/sdcc,sdcc)
 SIM ?= $(if $(wildcard $(LOCAL)/s51),$(LOCAL)/s51,s51)
@@ -23,7 +31,7 @@ build/adapter: tests/adapter.c $(MODEL) firmware/*.h firmware/regions.def | buil
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Ifirmware tests/adapter.c $(MODEL) $(LDFLAGS) -o $@
 
 build/adapter-standalone: tests/adapter.c $(MODEL) firmware/*.h firmware/regions.def | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTANDALONE -Ifirmware tests/adapter.c $(filter-out firmware/loader.c,$(MODEL)) $(LDFLAGS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTANDALONE -Ifirmware tests/adapter.c $(filter-out firmware/loader.c firmware/readback.c,$(MODEL)) $(LDFLAGS) -o $@
 
 .PHONY: vm-test vm-test-standalone vm-test-rom
 vm-test: image
@@ -31,6 +39,17 @@ vm-test: image
 
 vm-test-standalone: standalone
 	python3 -B tests/vm.py "$(SIM)" standalone
+
+.PHONY: large-sim vm-test-large
+large-sim: build/large/active.ihx
+	cd build/large && python3 -B ../../tools/sim.py "$(SIM)"
+
+build/large/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/*.c firmware/*.h tools/link.py tools/image.py | build
+	mkdir -p build/large
+	cd build/large && python3 -B ../../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS) -DNCM_NTB_BYTES=61440 -DNCM_FRAMES=40
+
+vm-test-large: large-sim
+	python3 -B tests/vm.py "$(SIM)" large
 
 vm-test-rom: standalone
 	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }
@@ -64,7 +83,7 @@ build/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/*.c fi
 adapter-sim: image
 	cd build && python3 -B ../tools/sim.py "$(SIM)"
 
-loader-test: image
+loader-test: image standalone
 	PYTHONPATH=tools python3 -B tests/host.py
 
 .PHONY: standalone standalone-sim rom-sim

@@ -4,11 +4,11 @@
 XDATA uint8_t pending[2];
 
 void bus_event(uint8_t event) {
-    uint8_t port;
-    if (event != 2 && event != 9) {
-        return;
+    if (event == 2) {
+        pending[0] = 0;
+        ncm_reset(0);
+    } else if (event == 9) {
+        pending[1] = 0;
+        ncm_reset(1);
     }
-    port = (event == 9);
-    ncm_reset(port);
-    pending[port] = 0;
 }

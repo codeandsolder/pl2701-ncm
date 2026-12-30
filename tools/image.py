@@ -61,8 +61,80 @@ def ljmp(dest):
     return b"\x02" + dest.to_bytes(2, "big")
 
 
+def mac(seed, port):
+    require(len(seed) == 6 and port in (0, 1), "bad MAC seed or port")
+    address = bytearray(seed)
+    address[0] = (address[0] & 0xfc) | 2
+    address[5] = (address[5] & 0xfe) | port
+    return address.hex().upper()
+
+
+def region_table():
+    return b"".join(p.start.to_bytes(2, "little") + bytes([p.stop-p.start])
+                    for p in regions().values())
+
+
+def checked_layout(directory, data):
+    """Recheck the linked memory layout, including older builds.
+
+    An IHX checksum covers one record. It cannot catch dropped records, a
+    valid map from another build or a different firmware region table.
+    """
+    path = directory / "active.map"
+    names = symbols(path)
+    segments = re.findall(r"^(\w+)\s+([\da-fA-F]+)\s+([\da-fA-F]+) = .*\(REL,CON,(CODE|XDATA)\)",
+                          path.read_text(), re.M)
+    expected = set()
+    xdata = []
+    table = None
+    for name, addr, size, kind in segments:
+        start, length = int(addr, 16), int(size, 16)
+        if kind == "XDATA":
+            xdata.append((start, length))
+            continue
+        if name == "REGIONS":
+            require(0xf250 <= start and start+length <= 0xf2a0 and length == len(region_table()),
+                    "wrong region table location")
+            table = start
+        require(start + length <= 65536, f"invalid {name} address")
+        span = range(start, start+length)
+        require(not expected.intersection(span), f"overlap at {name}")
+        expected.update(span)
+    require(data.keys() == expected, "IHX coverage differs from map")
+    require(len(xdata) == 1 and xdata[0][0] == names.get("payload") == 0x1700
+            and 112 <= xdata[0][1] <= 0xe0, "wrong XDATA layout")
+    return names, table
+
+
+def lab_layout(directory, data):
+    """Check V9b entry points and the copy commands before writing to RAM."""
+    names, table = checked_layout(directory, data)
+
+    def check(addr, block, what):
+        require(all(data.get(addr+i) == b for i, b in enumerate(block)), f"bad {what}")
+
+    def target(key):
+        addr = names.get(key)
+        require(addr in data, f"missing {key}")
+        return addr.to_bytes(2, "big")
+
+    check(0xf200, ljmp(0x7efd), "resident EP0 bypass")
+    check(0xf203, bytes.fromhex("90 01 00 e0 b4 c0 08 a3 e0 b4 f7 03 02 ff 28"), "lab channel")
+    check(0xf218, b"\x12" + target("handle_setup"), "setup call")
+    check(0xf245, b"\x8f\x82\x02" + target("bus_event"), "event hook")
+    check(0xf24a, b"\x12" + target("poll_link") + ljmp(0x42f0), "poll hook")
+    require(table is not None, "missing loader region table")
+    check(table, region_table(), "loader region table")
+    check(0xf2a0, b"\x12" + target("load_region") + ljmp(0xf3b9), "loader call")
+    check(names.get("ncm_config", 0), bytes([9, 2, 112, 0, 2, 1]), "configuration pointer")
+    require([names.get(k + "_entry") for k in ("setup", "event", "poll")] ==
+            [0xf203, 0xf245, 0xf24a], "wrong ROM entry points")
+    return names
+
+
 def build_image(original, directory):
     from lab import OVERLAY
+    require(len(original) == 65536, "bad reference length")
     image = bytearray(original)
     image[OVERLAY] = bytes(400)
     allowed = set(range(OVERLAY.start, OVERLAY.stop))
@@ -74,12 +146,9 @@ def build_image(original, directory):
     require(data.keys() <= allowed, "code outside live regions")
     for addr, b in data.items():
         image[addr] = b
-    names = symbols(directory / "active.map")
+    names = lab_layout(directory, data)
     for region, entry in (("MAIN", "poll"), ("SETUP", "setup"), ("DISPATCH", "event")):
-        dest = names[entry + "_entry"]
-        require(0xf203 <= dest < 0xf2a0, f"bad {entry} gate")
-        image[slots[region]] = ljmp(dest)
-    require(image[0xf200:0xf203] == ljmp(0x7efd), "missing resident EP0 bypass")
+        image[slots[region]] = ljmp(names[entry + "_entry"])
     return bytes(image)
 
 

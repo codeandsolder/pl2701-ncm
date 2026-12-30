@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess as sp
 import time
@@ -21,7 +22,16 @@ def exclusive():
             lock.bind("\0pl2701-ncm." + SERIAL_HASH)
         except OSError as exc:
             raise RuntimeError("another cable operation may be in progress") from exc
-        yield
+        # SIGTERM would otherwise skip Python's context managers and leave
+        # private namespaces, driver tuning or disabled USB ports behind.
+        def terminate(signum, frame):
+            raise SystemExit(128+signum)
+
+        old = signal.signal(signal.SIGTERM, terminate)
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, old)
 
 
 def read(base, name):

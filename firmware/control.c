@@ -8,6 +8,11 @@ uint8_t handle_setup(uint8_t port) {
     if (setup[0] == 0x80 && setup[1] == 6) {
         return get_descriptor(port);
     }
+#ifndef STANDALONE
+    if (setup[0] == 0xc0) {
+        return readback();
+    }
+#endif
     if (setup[0] == 0x21 || setup[0] == 0xa1 || (setup[0] == 1 && setup[1] == 11) ||
         (setup[0] == 0x81 && setup[1] == 10)) {
         uint8_t out_len = 0;

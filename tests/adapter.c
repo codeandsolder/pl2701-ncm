@@ -102,6 +102,9 @@ static void test_carrier(void) {
 }
 
 #ifdef STANDALONE
+extern volatile uint8_t events[2];
+extern uint8_t controller;
+
 static void test_board(void) {
     memset(setup, 0, 8);
     setup[0] = 0x80;
@@ -125,8 +128,34 @@ static void test_board(void) {
     setup[0] = 0xc0;
     setup[1] = 0xf7;
     assert(handle_setup(1) == NCM_STALL);
+    const uint8_t page[] = {0xc0, 0xf6, 0, 0, 0, 0, 64, 0};
+    memcpy(setup, page, sizeof page);
+    assert(handle_setup(1) == NCM_STALL);
+    for (controller = 0; controller < 2; ++controller) {
+        events[0] = events[1] = 0x8a;
+        reset_controller();
+        assert(events[controller] == 2 && events[1 - controller] == 0x8a);
+    }
 }
 #else
+static void test_readback(void) {
+    const uint8_t page[] = {0xc0, 0xf6, 0, 0, 0, 0, 64, 0};
+    memcpy(setup, page, sizeof page);
+    for (unsigned i = 0; i < 8192; ++i) {
+        xram[0xe000 + i] = (uint8_t)(i ^ (i >> 5));
+    }
+    for (unsigned i = 0; i < 128; ++i) {
+        setup[4] = (uint8_t)i;
+        assert(handle_setup(i & 1u) == 64);
+        assert(!memcmp(payload, XADDR(0xe000 + 64 * i), 64));
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        memcpy(setup, page, sizeof page);
+        setup[i] ^= 0x80;
+        assert(handle_setup(0) == NCM_STALL);
+    }
+}
+
 static void test_loader(void) {
     static const struct {
         unsigned start;
@@ -168,6 +197,7 @@ int main(void) {
     test_board();
     puts("standalone descriptors, carrier and DMA recovery checks passed");
 #else
+    test_readback();
     test_loader();
     puts("adapter control, carrier, DMA recovery and staging checks passed");
 #endif

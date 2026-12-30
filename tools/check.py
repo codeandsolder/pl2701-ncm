@@ -8,7 +8,7 @@ import socket
 import sys
 import time
 
-from bench import child, latency, snapshot
+from bench import child, latency, snapshot, tuning
 from fixture import command, exclusive, isolated, ns, require
 
 
@@ -61,12 +61,13 @@ def datagrams(mode, host, mtu, seed):
     maximum = mtu - (48 if family == socket.AF_INET6 else 28)
     endpoint = (host, 28000 + seed)
     rng = random.Random(seed)
-    # 72-byte Linux NTB16 header/table for 12 entries plus alignment,
-    # Ethernet, IP and UDP. Test around USB packet and MTU boundaries.
-    prefix = 74 + 14 + (mtu-maximum)
+    # Linux reserves NTH16 + NDP16 with a terminator. Include two bytes
+    # of alignment, Ethernet, IP and UDP for both firmware profiles.
     sizes = {0, 1, 7, 37, 64, 128, 511, 512, 513, maximum-1, maximum}
-    for boundary in range(1024, maximum+prefix+1, 1024):
-        sizes.update(range(boundary-prefix-1, boundary-prefix+2))
+    for entries in (12, 40):
+        prefix = 12 + 8 + 4*(entries+1) + 2 + 14 + (mtu-maximum)
+        for boundary in range(1024, maximum+prefix+1, 1024):
+            sizes.update(range(boundary-prefix-1, boundary-prefix+2))
     with socket.socket(family, socket.SOCK_DGRAM) as sock:
         sock.settimeout(4)
         if mode == "echo":
@@ -138,8 +139,14 @@ if __name__ == "__main__":
         parser.add_argument("--driver", choices=["rndis_host", "cdc_ncm"], default="cdc_ncm")
         parser.add_argument("--mtu", type=int, default=1500)
         parser.add_argument("--mib", type=int, default=512)
+        parser.add_argument("--full-ntb", action="store_true", help="use both verified receive limits for TX")
         parser.add_argument("--self-test", action="store_true", help="use two private veth interfaces")
+        parser.set_defaults(tx_timer_usecs=None, min_tx_pkt=None)
         args = parser.parse_args()
         require(0 < args.mib <= 8192, "expected 1..8192 MiB")
-        with exclusive():
+        require(not args.full_ntb or (args.driver == "cdc_ncm" and not args.self_test),
+                "full blocks need a physical NCM pair")
+        with exclusive(), ExitStack() as stack:
+            if args.full_ntb:
+                stack.enter_context(tuning(args))
             check(args.driver, args.mtu, args.mib * 1024 * 1024, args.self_test)

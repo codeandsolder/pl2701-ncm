@@ -48,7 +48,7 @@ lsusb -t
 ip -br link
 ```
 
-The installer unbinds this cable's interfaces, activates the loader, stages and verifies every section and reads back both full images. It checks configuration and MAC descriptors, then re-enumerates only the identified ports and verifies the active image. Each end should now bind `cdc_ncm` with a different MAC. Both ends must activate their data interface before the carrier comes up.
+Before writing RAM the installer compares the Intel HEX coverage and XDATA layout to the linker map and checks the loader's region table, entry points and calls. These checks detect some build errors and mix-ups. Use only a trusted local build. The installer unbinds this cable's interfaces, activates the loader, stages and verifies every section and reads back both full images. It checks configuration and MAC descriptors, then re-enumerates only the identified ports and verifies the active image. Each end should now bind `cdc_ncm` with a different MAC. Both ends must activate their data interface before the carrier comes up.
 
 For a cable between two different machines, the optional `--port 4-1` or `--port 6-1` mode requires that the other plug be physically disconnected throughout installation. It is simulated only. One end must remain powered or the lab image reloads from NOR. The two-ended verification and benchmarks below require both ends on this same host.
 
@@ -67,7 +67,11 @@ sudo python3 -B tools/bench.py cdc_ncm --seconds 60 --directions both >build/res
 python3 -B tools/report.py build/results/ncm.jsonl build/results/long.jsonl
 ```
 
+For paced IPv4 UDP, `--udp-mbps 2000 --directions both` offers 2,000 Mbit/s per direction. The default payload is the MTU minus 28 bytes. The IP don't-fragment flag is set. Use `--udp-length` for smaller payloads. Compare the receiver rates with the measured packet loss. Keep software-only smoke tests with the `veth` driver in a separate directory.
+
 Use a new filename for each benchmark. `--tx-timer-usecs` and `--min-tx-pkt` temporarily change the Linux driver's settings. The default benchmark leaves them alone. `--streams` controls parallel TCP flows and `--mtu` sets both endpoints. `tools/report.py --csv` prints one row per trial. To measure a reference after restoration, use the same commands with driver `rndis_host` and a new filename.
+
+For the separate Linux-only experiment, `make large-sim` builds an alternative IHX and map in `build/large`. Use that directory for both installation and rollback. `tools/check.py --full-ntb` and `tools/bench.py cdc_ncm --full-ntb` set TX to the advertised size only after checking both receive limits. This is a temporary setting on both network interfaces. The Linux hosts in the guest requested smaller receive blocks at probe, got a STALL and retained the full 61,440-byte receive buffers. They defaulted to 16,385-byte sends until explicitly changed. This experiment requires the two specified hosts and driver behavior. Leave the standard build at 15 KiB for normal testing.
 
 ```sh
 sudo build/venv/bin/python -B tools/live.py "$reference" restore --build "$image"
@@ -75,6 +79,8 @@ sudo build/venv/bin/python -B tools/live.py "$reference" verify
 ```
 
 The normal rollback restores legacy hooks and the 4 KiB primary allocation, then re-enumerates the original configuration. A cold disconnect of **both ends together** also discards all RAM changes. USB reset alone does not reset the shared MCU.
+
+To compare two prepared builds, use `switch --previous "$image" --build "$next"` in place of the restore action. Keep both directories. If only NTB sizes or the frame limit change in a single region of a compatible build, the installer commits that region once with interrupts masked. Otherwise it restores the known preimage and installs the new build. Both paths verify the entire new patch. After success use the new directory for rollback.
 
 If an operation was interrupted and EP0 still works, `recover --build "$image"` checks both ends against the exact sequence of known intermediate images before attempting restoration. It rejects a busy command, latched failure or unknown bytes. A staged command is never blindly replayed. Keep the matching IHX and map. If EP0 has stopped responding, do a physical cold disconnect. Do not try to solve that failure with NOR programming.
 

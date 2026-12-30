@@ -37,7 +37,7 @@ class Port:
                 self.read(0xf02b, 8) == bytes.fromhex("53 a8 7f c0 f0 c0 00 c0"),
                 f"{path} expected V9b resident loader")
 
-    def get(self, addr, size, value=6):
+    def control(self, request, value, index, size):
         from usb.core import USBTimeoutError
         # V9b had short replies and one wedged EP0 under continuous unpaced
         # diagnostic reads. Leave time for the shared MCU to run its main loop.
@@ -45,12 +45,14 @@ class Port:
         if wait > 0:
             time.sleep(wait)
         try:
-            return bytes(self.usb.ctrl_transfer(0xc0, 0xf7, 0x7b00 | value,
-                                                addr, size, timeout=1000))
+            return bytes(self.usb.ctrl_transfer(0xc0, request, value, index, size, timeout=1000))
         except USBTimeoutError as exc:
-            raise TimeoutError(f"{self.path} V9b timeout at {addr:04x}") from exc
+            raise TimeoutError(f"{self.path} V9b request {request:02x} timeout at {index:04x}") from exc
         finally:
             self.next_request = time.monotonic() + .0005
+
+    def get(self, addr, size, value=6):
+        return self.control(0xf7, 0x7b00 | value, addr, size)
 
     def read(self, addr, count, xdata=False):
         require(0 <= addr <= 65536-count and count > 0, "read out of range")
@@ -76,14 +78,34 @@ class Port:
     def xdata(self, addr, count):
         return self.read(addr, count, True)
 
-    def verify(self, addr, data, xdata=False):
-        actual = self.read(addr, len(data), xdata)
+    def page(self, index):
+        require(0 <= index < 128, "invalid patch page")
+        for attempt in range(3):
+            try:
+                data = self.control(0xf6, 0, index, 64)
+            except TimeoutError:
+                if attempt == 2:
+                    raise
+            else:
+                if len(data) == 64:
+                    return data
+            time.sleep(.05)
+        raise RuntimeError(f"{self.path} incomplete patch page {index}")
+
+    def verify(self, addr, data, xdata=False, pages=False):
+        def capture():
+            if pages:
+                require(addr == 0xe000 and len(data) == 8192 and not xdata, "wrong patch size")
+                return b"".join(self.page(i) for i in range(128))
+            return self.read(addr, len(data), xdata)
+
+        actual = capture()
         if actual != data and not xdata:
             print(f"{self.path} inconsistent CODE at {addr:04x}, requiring two complete rereads",
                   file=sys.stderr, flush=True)
             time.sleep(.05)
             for _ in range(2):
-                actual = self.read(addr, len(data))
+                actual = capture()
                 if actual != data:
                     break
         if actual != data:

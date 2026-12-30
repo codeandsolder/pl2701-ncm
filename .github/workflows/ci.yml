@@ -11,5 +11,5 @@ jobs:
     with:
       native-command: make test wire
       native-packages: libusb-1.0-0-dev
-      sdcc-command: make size sim adapter-sim standalone-sim loader-test
+      sdcc-command: make size sim adapter-sim standalone-sim large-sim loader-test
       sdcc-packages: sdcc-ucsim

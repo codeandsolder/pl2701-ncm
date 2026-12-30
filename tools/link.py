@@ -6,12 +6,12 @@ import subprocess as sp
 import sys
 
 from fixture import require
-from image import ROOT, read_hex, regions, symbols
+from image import ROOT, lab_layout, read_hex, regions, symbols
 
 MODULES = {"ncm": "CONTROL", "descriptor": "GETDESC", "notification": "NOTIFY",
            "control": "EP0", "link": "LINK", "irq": "IRQ", "event": "EVENT", "loader": "LOADER",
-           "boot": "PROVISION"}
-FIXED = {"GATES": (0xf200, 0xf260), "REGIONS": (0xf260, 0xf2a0),
+           "boot": "PROVISION", "readback": "READBACK"}
+FIXED = {"GATES": (0xf200, 0xf250), "REGIONS": (0xf250, 0xf2a0),
          "LOADSTUB": (0xf2a0, 0xf2a6), "LOADER": (0xf2a6, 0xf390)}
 
 
@@ -58,6 +58,7 @@ def main():
         flags.remove("--standalone")
         flags.append("-DSTANDALONE")
         del modules["loader"]
+        del modules["readback"]
     opts = [cc, "-mmcs51", "--model-large", "--opt-code-size", *flags]
     abi = (ROOT / "firmware/abi.asm").read_text()
     Path("gates.asm").write_text(f"LAB = {int(lab)}\n" + abi)
@@ -99,10 +100,7 @@ def main():
     require(expected == code.keys() and names["payload"] == 0x1700, "unexpected link layout")
     require(not any(a in code for a in range(0xe000, 0xe100)), "jump table overlap")
     if lab:
-        expected_table = b"".join(p.start.to_bytes(2, "little") + bytes([p.stop-p.start])
-                                  for p in regions().values())
-        require(bytes(code[layout["REGIONS"]+i] for i in range(len(expected_table))) == expected_table,
-                "region table differs from host")
+        lab_layout(Path("."), code)
         print(f"{len(code)} CODE bytes plus three jumps, {sizes['XSEG']} XDATA bytes")
     else:
         require("load_region" not in names, "lab loader linked in standalone mode")

@@ -16,19 +16,33 @@ def trials(path):
     fixture, = [e for e in events if e["kind"] == "fixture"]
     idle, = [e["rtt"] for e in events if e["kind"] == "idle"]
     opt = fixture["args"]
+    udp = bool(opt.get("udp_mbps"))
     settings = [e["values"] for e in events if e["kind"] == "profile"]
     if settings:
         require(len(settings) == 2 and settings[0] == settings[1], "different host settings")
     config = settings[0] if settings else {}
     records = [e for e in events if e["kind"] == "test"]
-    require(len(records) == opt["repeat"] * len(opt["directions"]), "incomplete run")
+    schedule = opt["directions"]
+    expected = [schedule[(i+j) % len(schedule)] for i in range(opt["repeat"])
+                for j in range(len(schedule))]
+    require(expected and [r["direction"] for r in records] == expected, "incomplete or misordered run")
     for number, result in enumerate(records, 1):
-        receivers = [v for k, v in result["summary"].items() if k.startswith("sum_received")]
-        require(len(receivers) == (2 if result["direction"] == "both" else 1), "missing receiver")
+        # iperf uses different meanings for the UDP and TCP "sender"
+        # field. Identify the receiving totals by direction and key.
+        directions = {"rev": ["rev"], "fwd": ["fwd"], "both": ["fwd", "rev"]}[result["direction"]]
+        receivers = [result["summary"][k] for k in ("sum_received", "sum_received_bidir_reverse")
+                     if k in result["summary"]]
+        require(len(receivers) == len(directions), "missing receiver")
         seconds = max(s["seconds"] for s in receivers)
         total = sum(s["bytes"] for s in receivers)
         rate = 8 * total / (1e9 * seconds)
-        require(abs(seconds-opt["seconds"]) < .1 and
+        by_direction = {d: round(8e-9*s["bytes"]/seconds, 6)
+                        for d, s in zip(directions, receivers, strict=True)}
+        if udp:
+            packets = sum(s["packets"] for s in receivers)
+            lost = sum(s["lost_packets"] for s in receivers)
+            require(packets > 0 and 0 <= lost <= packets, "invalid UDP loss counters")
+        require(all(abs(s["seconds"]-opt["seconds"]) < .1 for s in receivers) and
                 math.isclose(rate, result["gbps"], rel_tol=.0001), "check measurement window")
         counters = list(zip(result["before"], result["after"], strict=True))
         require(len(counters) == 2, "missing interface counters")
@@ -40,6 +54,14 @@ def trials(path):
             return sum(b["driver"].get(key, 0) - a["driver"].get(key, 0) for a, b in counters)
 
         overhead = extra("tx_overhead")
+        blocks = extra("tx_ntbs")
+        # Interface/driver counters span the omitted warm-up too. Use the
+        # complete iperf interval duration for an approximate transport rate.
+        period = sum(i["sum"]["seconds"] for i in result["intervals"])
+        require(abs(period - opt["seconds"] - 1) < .15, "missing warm-up or interval")
+        traffic = delta("tx", "bytes") + overhead
+        require(traffic > 0 and overhead >= 0 and blocks >= 0, "counter reset")
+        require(opt["driver"] != "cdc_ncm" or blocks > 0, "missing NCM counters")
         rtt = result["rtt"]
         yield dict(series=path.stem, trial=number, driver=opt["driver"], mtu=opt["mtu"],
                    streams=opt["streams"], direction=result["direction"],
@@ -50,23 +72,36 @@ def trials(path):
                    rx_drops=delta("rx", "dropped"), errors=delta("tx", "errors")+delta("rx", "errors"),
                    idle_ms=round(idle["mean"], 4), loaded_ms=round(rtt["mean"], 4),
                    p95_ms=rtt["p95"], lost_pings=rtt["lost"],
-                   framing_pct=round(100*overhead/(delta("tx", "bytes")+overhead), 3) if overhead else "",
-                   host_busy_cores=round(result["busy_cores"], 3))
+                   framing_pct=round(100*overhead/traffic, 3) if blocks else "",
+                   tx_ntbs=blocks or "", bytes_per_ntb=round(traffic/blocks, 1) if blocks else "",
+                   frames_per_ntb=round(delta("tx", "packets")/blocks, 3) if blocks else "",
+                   ncm_tx_gbps_incl_warmup=round(8e-9*traffic/period, 4) if blocks else "",
+                   ntb_full_pct=round(100*extra("tx_reason_ntb_full")/blocks, 3) if blocks else "",
+                   ntb_frame_limit_pct=round(100*extra("tx_reason_max_datagram")/blocks, 3) if blocks else "",
+                   ntb_timer_pct=round(100*extra("tx_reason_timeout")/blocks, 3) if blocks else "",
+                   host_busy_cores=round(result["busy_cores"], 3),
+                   fwd_gbps=by_direction.get("fwd", ""), rev_gbps=by_direction.get("rev", ""),
+                   idle_lost_pings=idle["lost"], protocol="udp" if udp else "tcp",
+                   udp_offered_mbps_per_direction=opt.get("udp_mbps"), udp_length=opt.get("udp_length"),
+                   udp_packets=packets if udp else None, udp_lost=lost if udp else None,
+                   udp_loss_pct=round(100*lost/packets, 5) if udp else None)
 
 
 def summary(rows):
     groups = defaultdict(list)
     for row in rows:
         groups[row["series"]].append(row)
-    print("series                    fwd     rev    both  idle_ms  retx  tx_drops")
+    print("series                    fwd     rev    both  idle_ms  retx  tx_drops  UDP lost")
     for name, group in groups.items():
         rates = []
         for direction in ("fwd", "rev", "both"):
             samples = [r["gbps"] for r in group if r["direction"] == direction]
             rates.append(f"{statistics.median(samples):7.3f}" if samples else "      -")
+        def count(key):
+            return "-" if group[0][key] is None else str(sum(r[key] for r in group))
+
         print(f"{name:23s}", *rates, f"{group[0]['idle_ms']:8.3f}",
-              f"{sum(r['retransmits'] for r in group):5}",
-              f"{sum(r['tx_drops'] for r in group):9}")
+              f"{count('retransmits'):>5}", f"{count('tx_drops'):>9}", f"{count('udp_lost'):>9}")
 
 
 if __name__ == "__main__":

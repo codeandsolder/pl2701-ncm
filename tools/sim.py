@@ -67,9 +67,13 @@ class Sim:
                 self.setup(p, "80 06 02 03 09 04 ff 00", 22)
                 self.check("xram", 0x1700, bytes([22, 3]) + "PL2701 NCM".encode("utf-16le"))
                 self.setup(p, "c0 f7 06 7b 00 e0 08 00", 255)
+                self.setup(p, "c0 f6 00 00 00 00 40 00", 255)
             else:
                 self.setup(p, "80 06 00 01 00 00 12 00", 254)
                 self.setup(p, "c0 f7 06 7b 00 e0 08 00", 254)
+                self.setup(p, "c0 f6 00 00 48 00 40 00", 64)
+                self.check("xram", 0x1700, [code[0xf200+i] for i in range(64)])
+                self.setup(p, "c0 f6 00 00 80 00 40 00", 255)
             self.setup(p, "80 06 00 02 00 00 09 00", 9)
             self.setup(p, "80 06 00 02 00 00 ff 00", 112)
             self.check("xram", 0x1700, [code[cfg+i] for i in range(112)])
@@ -105,6 +109,22 @@ class Sim:
         if self.standalone:
             data = standalone_patch(Path("."), bytes(range(6)))
             require(len(data) == 8192 and data[-4:] == b"JUMP", "standalone header error")
+            # Controller reset runs in interrupt bank 1. The C wrapper must
+            # preserve R6:R7 until the mask ROM consumes the controller ID.
+            dest = self.names["reset_controller"]
+            self.write("rom", 0x500, [0x12, dest >> 8, dest & 255])
+            self.write("rom", 0x45dc, [0x22])
+            self.write("sfr", 0xd0, [8])
+            for p in (0, 1):
+                self.write("iram", 0x20, [0x8a, 0x8a])
+                self.write("iram", 0xe, [p*2, 0])
+                self.log.append("run 0x500 0x45dc")
+                self.check("iram", 0xe, [p*2, 0])
+                self.check("sfr", 0x81, [0xd8])
+                self.write("iram", 0x20+p, [0])
+                self.run(0x45dc, 0x503)
+                self.check("iram", 0x20+p, [2])
+                self.check("iram", 0x21-p, [0x8a])
             return
         for i, area in enumerate(regions().values()):
             count = area.stop - area.start
