@@ -6,7 +6,9 @@
 #define NCM_NTB_BYTES 15360
 #endif
 #ifndef NCM_FRAMES
-#define NCM_FRAMES 12
+/* End the block by frame count before it runs out of bytes at MTU 1500.
+ * Linux can otherwise leave an extra pending frame when its USB queue stops. */
+#define NCM_FRAMES 10
 #endif
 #ifndef NCM_SEGMENT
 #define NCM_SEGMENT 8192

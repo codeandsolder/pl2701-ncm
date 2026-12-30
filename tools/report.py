@@ -104,15 +104,42 @@ def summary(rows):
               f"{count('retransmits'):>5}", f"{count('tx_drops'):>9}", f"{count('udp_lost'):>9}")
 
 
+def queue_trials(path):
+    log = path.read_text().splitlines()
+    require("GUEST TEST PASSED" in log, "incomplete VM run")
+    rows = [json.loads(l[6:]) for l in log if l.startswith("QUEUE ")]
+    require([(r["timer"], r["iteration"]) for r in rows] ==
+            [(t, i) for t in (400, 40, 5) for i in range(12)], "missing queue test")
+    require(len({(r["kernel"], r["frames"]) for r in rows}) == 1, "mixed log")
+    for r in rows:
+        require(r["offered"] == r["received"] + r["missing"] == 512 and
+                r["held"] > 0 and r["drops"] == r["missing"], "unexplained frame count")
+    return rows
+
+
+def queue_summary(rows):
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["kernel"], r["frames"], r["timer"])].append(r)
+    print("kernel                    frames  timer_us  offered  missing   drops")
+    for (kernel, limit, timer), group in sorted(groups.items()):
+        print(f"{kernel:25s} {limit:6} {timer:9}",
+              *(f"{sum(r[k] for r in group):7}" for k in ("offered", "missing", "drops")))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+", type=Path)
     parser.add_argument("--csv", action="store_true")
+    parser.add_argument("--queues", action="store_true", help="read vm-test-queues logs")
     args = parser.parse_args()
-    rows = [r for f in args.files for r in trials(f)]
+    reader = queue_trials if args.queues else trials
+    rows = [r for f in args.files for r in reader(f)]
     if args.csv:
         writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
+    elif args.queues:
+        queue_summary(rows)
     else:
         summary(rows)

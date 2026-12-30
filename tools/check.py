@@ -62,9 +62,9 @@ def datagrams(mode, host, mtu, seed):
     endpoint = (host, 28000 + seed)
     rng = random.Random(seed)
     # Linux reserves NTH16 + NDP16 with a terminator. Include two bytes
-    # of alignment, Ethernet, IP and UDP for both firmware profiles.
+    # of alignment, Ethernet, IP and UDP for the three firmware profiles.
     sizes = {0, 1, 7, 37, 64, 128, 511, 512, 513, maximum-1, maximum}
-    for entries in (12, 40):
+    for entries in (10, 12, 40):
         prefix = 12 + 8 + 4*(entries+1) + 2 + 14 + (mtu-maximum)
         for boundary in range(1024, maximum+prefix+1, 1024):
             sizes.update(range(boundary-prefix-1, boundary-prefix+2))

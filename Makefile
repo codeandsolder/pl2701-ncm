@@ -40,7 +40,7 @@ vm-test: image
 vm-test-standalone: standalone
 	python3 -B tests/vm.py "$(SIM)" standalone
 
-.PHONY: large-sim vm-test-large
+.PHONY: large-sim vm-test-large vm-test-queues
 large-sim: build/large/active.ihx
 	cd build/large && python3 -B ../../tools/sim.py "$(SIM)"
 
@@ -50,6 +50,18 @@ build/large/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/
 
 vm-test-large: large-sim
 	python3 -B tests/vm.py "$(SIM)" large
+
+# Reference profile for testing a byte-limited vs frame-limited NTB.
+build/twelve/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/*.c firmware/*.h tools/link.py tools/image.py | build
+	mkdir -p build/twelve
+	cd build/twelve && python3 -B ../../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS) -DNCM_FRAMES=12
+
+vm-test-queues: image build/twelve/active.ihx
+	TEST_QUEUES=1 python3 -B tests/vm.py "$(SIM)" twelve
+	cp build/guest.log build/queue-12.log
+	TEST_QUEUES=1 python3 -B tests/vm.py "$(SIM)"
+	cp build/guest.log build/queue-10.log
+	python3 -B tools/report.py --queues build/queue-12.log build/queue-10.log
 
 vm-test-rom: standalone
 	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }

@@ -108,7 +108,7 @@ class Bridge:
             if side is None:
                 continue
             peer = self.sides[1-p]
-            while peer and side.out and peer.rx:
+            while peer and side.out and peer.rx and not side.hold:
                 seq, data, zlp = side.out.popleft()
                 dst, capacity = peer.rx.popleft()
                 require(len(data) <= capacity, "oversize forwarded NTB")
@@ -117,6 +117,8 @@ class Bridge:
                 require(len(data) == capacity or len(data) % 1024 or zlp,
                         "no short packet or ZLP before end of receive buffer")
                 side.frames += check_block(data, self.fw.limits, self.fw.segment)
+                if side.observe:
+                    side.observe(data)
                 side.biggest = max(side.biggest, len(data))
                 peer.reply(dst, data)
                 side.reply(seq, actual=len(data))
@@ -128,6 +130,7 @@ class Side:
         self.bridge, self.p, self.vport = bridge, p, vport
         self.irq, self.rx, self.out = deque(), deque(), deque()
         self.blocks = self.frames = self.biggest = 0
+        self.hold, self.observe = False, None
         self.closing = False
         with bridge.lock:
             bridge.fw.bus_event(9 if p else 2)
@@ -280,6 +283,13 @@ def main():
     attach(1)
     require(macs[0] != macs[1], "duplicate MAC")
     wait_for(bridge, connected)
+    if Path("/queues.py").is_file():
+        from queues import experiment
+        experiment(bridge, names, ifaces, macs)
+        for side in tuple(bridge.sides):
+            side.disconnect()
+        bridge.fw.close()
+        return
     test(names, ifaces)
     for p in (0, 1):
         require("Speed: 2500Mb/s" in command(*ns(names[p], "ethtool", ifaces[p])), "missing speed event")

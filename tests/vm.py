@@ -47,7 +47,7 @@ def prepare(root):
             program(root, path)
     program(root, Path(shutil.which(sys.argv[1]) or sys.argv[1]), "s51")
     variant = sys.argv[2] if len(sys.argv) > 2 else "."
-    if variant not in (".", "standalone", "large"):
+    if variant not in (".", "standalone", "large", "twelve"):
         sys.exit("unknown firmware variant")
     build = ROOT / "build" / variant
     if len(sys.argv) > 3:
@@ -57,6 +57,8 @@ def prepare(root):
     put(root, build / "active.map", "active.map")
     if variant != ".":
         (root / variant).touch()
+    if os.environ.get("TEST_QUEUES"):
+        put(root, ROOT / "tests/queues.py", "queues.py")
     put(root, ROOT / "tests/controller.py", "controller.py")
     for script in ("fixture", "autolink", "check", "bench"):
         put(root, ROOT / "tools" / (script + ".py"), script + ".py")

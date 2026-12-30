@@ -22,6 +22,7 @@ Medians in Gbit/s. A dash means that direction was not run separately.
 | First NCM, 16384 / 40 / 4 | 1500 | 3 × 6 s | 2.312 | 2.314 | 4.396 | 3.19 ms |
 | NCM, 15360 / 20 / 8 | 1500 | 2 × 6 s | 2.439 | 2.464 | 4.569 | 3.16 ms |
 | NCM, 15360 / 12 / 8 | 1500 | 1 forward, 2 duplex × 5 s | 2.441 | — | **4.642** | 2.96 ms |
+| NCM, 15360 / 10 / 8, EP0 hung | 1500 | 1 forward, 2 duplex × 5 s | 2.434 | — | 4.599 | 1.59 ms |
 | NCM, 15360 / 20 / 8 | 3750 | 1 × 6 s | 2.488 | — | 4.747 | 2.64 ms |
 | NCM, 15360 / 20 / 8 | 7500 | 1 × 6 s | 2.502 | — | **4.805** | 1.27 ms |
 
@@ -44,7 +45,7 @@ The first ten profiles used two 5 s duplex measurements around a 5 s forward tes
 | 15464 | 16 | 8 | 4.440 | 2.382 |
 | 16384 | 40 | 8 | 4.431 | 2.307 |
 
-A subsequent 15360 / 10 / 8 run returned 4.599 duplex and 2.434 forward. EP0 was already unresponsive in this last case. The hardware forwarding path kept working.
+A subsequent 15360 / 10 / 8 run returned 4.599 duplex and 2.434 forward. EP0 was already unresponsive in this last case. The hardware forwarding path kept working. The median of the two duplex mean ping times was 1.59 ms, compared with 2.96 ms at 12 frames. With the control endpoint hung and just two samples, the latency difference needs a fresh test.
 
 A 15 KiB block fits ten full-size frames and room for NCM bookkeeping, with much less zero padding than 16 KiB. Measured framing overhead fell from about 7.2% on the initial duplex profile to 2.5% with 12 datagrams. The small matched comparison at 20 datagrams gave no evidence of a benefit from a larger FIFO on its own. See [Linux cdc_ncm framing and padding](https://codebrowser.dev/linux/linux/drivers/net/usb/cdc_ncm.c.html).
 
@@ -86,3 +87,22 @@ The ROM startup test used the first 512 bytes of the owner's saved board image. 
 The V9b 10-datagram build active at the time of the hardware failure and the new 16-byte interrupt build each passed an additional 131,072 simulated diagnostic reads. The test fired both USB interrupts together and ran the timer ISR during the test. Every returned byte matched CODE. No failure was reproduced. Real USB timing, DMA, controller state, power and physical resets remain outside the model. These results establish neither a fix for the physical timeout nor a sustained throughput figure. See [the design and test boundaries](docs/design.md).
 
 An optional 60 KiB / 40-frame build passed the guest tests on both kernels. Both directions produced full 61,440-byte transfers after adjusting the driver TX limit. Individual LTS guest runs at jumbo MTU counted a host TX drop with both 60 KiB and 15 KiB / 12-frame firmware despite exact application payload comparisons. No guest speed is used as a physical measurement.
+
+### Linux transmit queue stress test
+
+The default changed to 10 frames because a small throughput tradeoff prevented drops during this test. Earlier physical 15 KiB profiles measured 4.599 Gbit/s with 10 frames and 4.642 Gbit/s with 12. The 10-frame profile hit its frame limit on over 99.99% of transmitted blocks during the two duplex runs. The 12-frame profile usually hit its byte limit first.
+
+In a diskless guest we raised the sender's byte queue limits to 1 MiB and held USB bulk completions for 25 ms after enqueueing 512 numbered Ethernet frames of 1,514 bytes each. All trials reached 29 outstanding transfers. We then let the queue drain. Each cell below represents 12 bursts, or 6,144 frames, at the indicated Linux TX timer interval. Counts include drops while draining. See [individual trials](results/queues.csv).
+
+| Guest kernel | Frame limit | Missing at 400 µs | Missing at 40 µs | Missing at 5 µs |
+|---|---:|---:|---:|---:|
+| 7.3.1 | 12 | 19 | 74 | 396 |
+| 7.3.1 | 10 | 0 | 0 | 0 |
+| 6.18.55 LTS | 12 | 22 | 93 | 477 |
+| 6.18.55 LTS | 10 | 0 | 0 | 0 |
+
+All missing sequence numbers matched the Linux sender's TX drop counts. At 400 µs with the 12-frame limit, frame 291 went missing in each burst. There were 29 queued transfers of 10 frames each. The driver counted one extra block before we resumed transfers. Guest function tracing showed the timer trying to transmit, taking and releasing a USB power reference and freeing a buffer without submitting the extra transfer. This matches the [NCM driver's retained frame and timer callback](https://codebrowser.dev/linux/linux/drivers/net/usb/cdc_ncm.c.html) and the [USB network driver's stopped-queue check](https://raw.githubusercontent.com/torvalds/linux/master/drivers/net/usb/usbnet.c).
+
+This is a way to cause and avoid a specific Linux transmit drop. It does not show that every earlier drop on hardware had that cause. Jumbo frames, different kernels and memory pressure may still cause drops. Only one of the guest's two directions was stressed. No traffic left the VM.
+
+To reproduce, run `TEST_KERNEL=installed-kernel-release make vm-test-queues`. Save `build/queue-12.log` and `build/queue-10.log` separately for each kernel. Run `python3 -B tools/report.py --queues --csv` with those four logs to regenerate the table. The precise counts depend on scheduling. The test checks numbered payloads and fails if the 10-frame profile loses a frame.
