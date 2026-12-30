@@ -164,6 +164,34 @@ class RomSim(Sim):
             self.submit({port: data}, out=True)
         self.check_replies({port: response})
 
+    def overlapping_reads(self, image):
+        """Deliver the next lab setup before the previous dispatch returns."""
+        narrow = (0x4599, 0x459c, 0xe349, 0xf00a, 0x7efd, 0x1930, 0x7fe5)
+        wide = (0x4599, 0x7efd, 0x1930, 0x7fe5)
+        starts = ((bytes.fromhex("c0 f7 06 7b 28 ff 08 00"), image[0xff28:0xff30], narrow),
+                  (bytes.fromhex("c0 f6 00 00 12 00 40 00"), image[0xe480:0xe4c0], wide))
+        following = ((bytes.fromhex("c0 f7 06 7b 00 e0 08 00"), image[0xe000:0xe008]),
+                     (bytes.fromhex("c0 f6 00 00 7f 00 40 00"), image[0xffc0:]))
+        for port in (0, 1):
+            for first, a, earlier in starts:
+                for second, b in following:
+                    for peer in (port, 1-port):
+                        # The same port must wait for the command at 7FE7.
+                        # The other controller can interrupt the first at any time.
+                        before = earlier if peer != port else ()
+                        for pc in (*before, 0x7fe8, 0x7fee, 0x4544):
+                            self.queue({port: first})
+                            self.log.append(f"run 0xb7f8 {pc:#x}")
+                            if port == peer:
+                                self.check_replies({port: a})
+                            self.write("xram", 0xfc34 + (peer << 9), [0, 0, 0, 0x80])
+                            self.write("xram", 0xf000 + (peer << 9), second)
+                            self.arm_interrupt(peer, 9)
+                            self.run(pc, 0xb7fe)
+                            self.check_replies({peer: b} if port == peer else {port: a, peer: b})
+                            self.check("iram", 0x1f, bytes(3))
+                            self.check("xram", 0x17f0, bytes(3))
+
     def reopen(self):
         """Reactivate the data interface while ROM 42F0 is still dispatching."""
         for port in (0, 1):
@@ -330,5 +358,7 @@ if __name__ == "__main__":
                 test.reset_config(merged)
             if test.standalone:
                 test.aborted_config()
+            elif test.boot:
+                test.overlapping_reads(merged)
             path.write_text(intel_hex(merged))
             test.execute(sim, str(path), mode)

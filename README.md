@@ -4,7 +4,7 @@ Network-only firmware for the j5create JUC500 USB bridge. Plug the ends into two
 
 **Bench status, 30 December 2026.** Earlier RAM builds measured **4.60–4.64 Gbit/s aggregate TCP** at MTU 1500 versus 2.99 Gbit/s on the original RNDIS configuration of the same diagnostic cable. A jumbo run reached 4.80 Gbit/s. These are short, same-host tests on separate AMD controllers. Idle ping increased from 0.11 to 2.7 ms with the Linux NCM defaults. See [measurements and limitations](RESULTS.md) and [individual trials](results/trials.csv).
 
-The current default is 15 KiB with **10 frames per transfer**. The 12-frame profile was about 1% faster in short physical runs. When we forced the Linux USB queue to fill in a controlled guest test, the 10-frame profile delivered all 36,864 test frames and the 12-frame profile lost 1,081. That stress test concerns MTU 1500. Its loss rates do not describe ordinary cable use.
+The current default is 15 KiB with **10 frames per transfer**. The 12-frame profile was about 1% faster in short physical runs. When we forced the Linux USB queue to fill in [two rounds of guest tests](RESULTS.md#repeat-after-the-reset-and-reopen-fixes), the 10-frame profile delivered all 73,728 test frames and the 12-frame profile lost 2,139. That stress test concerns MTU 1500. Its loss rates do not describe ordinary cable use.
 
 There is an unresolved hardware failure. After many firmware switches and diagnostic reads, endpoint zero on both ends timed out. Network data still passed, then resetting the USB connection left the cable unable to enumerate. Both plugs must lose power together to restart the MCU. **No persistent changes were made to the cable.** An ordinary factory cable cannot use this RAM loader.
 

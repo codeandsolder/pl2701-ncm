@@ -94,6 +94,8 @@ Another test reopens the data interface by interrupting the ROM at 4544 just aft
 
 The V9b 10-datagram build active at the time of the hardware failure and the new 16-byte interrupt build each passed an additional 131,072 simulated diagnostic reads. The test fired both USB interrupts together and ran the timer ISR during the test. Every returned byte matched CODE. No diagnostic read failure was reproduced. Real USB timing, DMA, controller state, power and physical resets remain outside the model. These results establish neither a fix for the physical timeout nor a sustained throughput figure. See [the design and test boundaries](docs/design.md).
 
+With SDCC 4.2 and 4.6, the latest firmware also passed 92 cases in which the next 8- or 64-byte read arrived before the previous dispatch returned. On the same port, the test waited for the first completion command. On opposite ports, it injected the second USB interrupt at several points during the first handler. Replies, stack, event flags and loader state were checked after each pair.
+
 An optional 60 KiB / 40-frame build passed the guest tests on both kernels. Both directions produced full 61,440-byte transfers after adjusting the driver TX limit. Individual LTS guest runs at jumbo MTU counted a host TX drop with both 60 KiB and 15 KiB / 12-frame firmware despite exact application payload comparisons. No guest speed is used as a physical measurement.
 
 ### Linux transmit queue stress test
@@ -129,3 +131,16 @@ The same stress test at MTU 8178 used 128 frames per burst. Each condition offer
 | 6.18.55 LTS | 7 | 0 | 0 | 0 |
 
 Use `make vm-test-queues-jumbo` and the same report command with `build/queue-40.log` and `build/queue-7.log` from each kernel. This is a stress case for Linux transmit queues. The 40-frame image remains useful at MTU 1500, where forty full-size frames fit.
+
+### Repeat after the reset and reopen fixes
+
+The [second set of 288 bursts](results/queues-repeat.csv) used firmware commit `090d8dc` and the same two Linux kernels, timers and frame sizes. The results below add the first and second sets. Each row represents 144 bursts under forced backpressure.
+
+| MTU | NTB bytes | Frame limit | Offered frames | Missing frames |
+|---:|---:|---:|---:|---:|
+| 1500 | 15360 | 12 | 73,728 | 2,139 |
+| 1500 | 15360 | 10 | 73,728 | 0 |
+| 8178 | 61440 | 40 | 18,432 | 960 |
+| 8178 | 61440 | 7 | 18,432 | 0 |
+
+This repeat tests the firmware's advertised limits with Linux. It does not measure physical performance. Both the standard and jumbo profiles avoided the specific queue loss when paired with their intended MTU.
