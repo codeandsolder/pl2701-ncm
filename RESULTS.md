@@ -144,3 +144,5 @@ The [second set of 288 bursts](results/queues-repeat.csv) used firmware commit `
 | 8178 | 61440 | 7 | 18,432 | 0 |
 
 This repeat tests the firmware's advertised limits with Linux. It does not measure physical performance. Both the standard and jumbo profiles avoided the specific queue loss when paired with their intended MTU.
+
+The clean build at `090d8dc` also passed 12 full guest runs, six configurations on each kernel. All five firmware builds and the standalone 8 KiB patch matched the local build byte for byte with SDCC 4.6. Running the standard 15 KiB firmware **outside** its intended MTU 1500 workload produced five host TX drops at MTU 8178 on Linux 6.18, spread over the lab and two standalone tests. TCP recovered every byte. The 60 KiB / seven-frame build had no TX drops in either full guest run.
