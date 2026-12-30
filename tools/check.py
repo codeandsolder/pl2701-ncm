@@ -66,7 +66,7 @@ def datagrams(mode, host, mtu, seed):
     sizes = {0, 1, 7, 37, 64, 128, 511, 512, 513, maximum-1, maximum}
     for entries in (10, 12, 40):
         prefix = 12 + 8 + 4*(entries+1) + 2 + 14 + (mtu-maximum)
-        for boundary in range(1024, maximum+prefix+1, 1024):
+        for boundary in range(512, maximum+prefix+1, 512):
             sizes.update(range(boundary-prefix-1, boundary-prefix+2))
     with socket.socket(family, socket.SOCK_DGRAM) as sock:
         sock.settimeout(4)

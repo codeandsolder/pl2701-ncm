@@ -59,6 +59,10 @@ def prepare(root):
         (root / variant).touch()
     if os.environ.get("TEST_QUEUES"):
         put(root, ROOT / "tests/queues.py", "queues.py")
+    if os.environ.get("TEST_HS"):
+        if variant != "standalone":
+            sys.exit("USB 2 tests require the standalone patch")
+        (root / "high-speed").touch()
     put(root, ROOT / "tests/controller.py", "controller.py")
     for script in ("fixture", "autolink", "check", "bench"):
         put(root, ROOT / "tools" / (script + ".py"), script + ".py")

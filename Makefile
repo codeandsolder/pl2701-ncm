@@ -33,12 +33,15 @@ build/adapter: tests/adapter.c $(MODEL) firmware/*.h firmware/regions.def | buil
 build/adapter-standalone: tests/adapter.c $(MODEL) firmware/*.h firmware/regions.def | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTANDALONE -Ifirmware tests/adapter.c $(filter-out firmware/loader.c firmware/readback.c,$(MODEL)) $(LDFLAGS) -o $@
 
-.PHONY: vm-test vm-test-standalone vm-test-rom
+.PHONY: vm-test vm-test-standalone vm-test-rom vm-test-hs
 vm-test: image
 	python3 -B tests/vm.py "$(SIM)"
 
 vm-test-standalone: standalone
 	python3 -B tests/vm.py "$(SIM)" standalone
+
+vm-test-hs: standalone
+	TEST_HS=1 python3 -B tests/vm.py "$(SIM)" standalone $(if $(V9B),"$(abspath $(V9B))")
 
 .PHONY: large-sim vm-test-large vm-test-queues
 large-sim: build/large/active.ihx

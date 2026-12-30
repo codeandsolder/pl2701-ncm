@@ -1,6 +1,7 @@
 """Two USB/IP loopback devices, run only by the diskless test guest."""
 from collections import deque
 import errno
+import json
 from pathlib import Path
 import socket
 import struct
@@ -14,6 +15,8 @@ from controller import Controller
 from fixture import command, ns, require
 
 VHCI = Path("/sys/devices/platform/vhci_hcd.0")
+HS = Path("/high-speed").exists()
+PACKET = 512 if HS else 1024
 # Stand-ins for board descriptors provided by the immutable ROM.
 DEVICE = bytes.fromhex("12 01 00 03 ef 02 01 09 11 07 00 75 00 01 01 02 03 01")
 BOS = bytes.fromhex("05 0f 16 00 02 07 10 02 02 00 00 00 0a 10 03 00 0e 00 01 0a ff 07")
@@ -114,7 +117,7 @@ class Bridge:
                 require(len(data) <= capacity, "oversize forwarded NTB")
                 # The model forwards one NTB per URB. A smaller transfer
                 # ending in a full packet must have an explicit terminator.
-                require(len(data) == capacity or len(data) % 1024 or zlp,
+                require(len(data) == capacity or len(data) % PACKET or zlp,
                         "no short packet or ZLP before end of receive buffer")
                 side.frames += check_block(data, self.fw.limits, self.fw.segment)
                 if side.observe:
@@ -126,7 +129,7 @@ class Bridge:
 
 
 class Side:
-    def __init__(self, bridge, p, vport):
+    def __init__(self, bridge, p, vport, high=HS):
         self.bridge, self.p, self.vport = bridge, p, vport
         self.irq, self.rx, self.out = deque(), deque(), deque()
         self.blocks = self.frames = self.biggest = 0
@@ -136,7 +139,7 @@ class Side:
             bridge.fw.bus_event(9 if p else 2)
             self.count = bridge.fw.x[0x17e8+p]
             bridge.sides[p] = self
-            bridge.fw.x[0xfc01+0x200*p] = 0x82
+            bridge.fw.x[0xfc01+0x200*p] = 0x81 if high else 0x82
             bridge.fw.x[0xfc8e+0x200*p] = 0
         # The kernel owns one end of this loopback connection after attach.
         with socket.socket() as listener:
@@ -148,7 +151,7 @@ class Side:
                 self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.worker = threading.Thread(target=self.process, daemon=True)
                 self.worker.start()
-                (VHCI / "attach").write_text(f"{vport} {client.fileno()} {65537+p} 5")
+                (VHCI / "attach").write_text(f"{vport} {client.fileno()} {65537+p} {3 if high else 5}")
 
     def disconnect(self):
         with self.bridge.lock:
@@ -227,7 +230,8 @@ def wait_for(bridge, condition):
 
 def main():
     require(Path("/run/firmware-test-guest").read_text().strip() == "pl2701", "test guest only")
-    vports = [int(l.split()[1]) for l in (VHCI/"status").read_text().splitlines() if l.startswith("ss")]
+    vports = [int(l.split()[1]) for l in (VHCI/"status").read_text().splitlines()
+              if l.startswith("hs" if HS else "ss")]
     bridge = Bridge()
     interfaces = Path("/sys/class/net")
     ifaces = [None, None]
@@ -238,7 +242,7 @@ def main():
         command("ip", "netns", "add", name)
         command("ip", "-n", name, "link", "set", "lo", "up")
 
-    def bind(p):
+    def bind(p, high=HS):
         name = names[p]
         wait_for(bridge, lambda: any(interfaces.glob("usb*")))
         iface, = [d.name for d in interfaces.glob("usb*")]
@@ -247,9 +251,13 @@ def main():
         driver = (dev/"device/driver").resolve().name
         configs[p] = (dev/"device").resolve().parent / "bConfigurationValue"
         require("vhci_hcd.0" in configs[p].parts, "only operate on guest ports")
+        rate = (configs[p].parent / "speed").read_text().strip()
+        require(rate == ("480" if high else "5000"), f"unexpected USB speed {rate}")
         mac = (dev/"address").read_text().strip()
         print(name, iface, driver, mac)
         require(driver == "cdc_ncm", "missing NCM")
+        status, = json.loads(command("ip", "-j", "-d", "link", "show", "dev", iface))
+        require(status["max_mtu"] == (1500 if high else 8178), "wrong driver MTU limit")
         if Path("/large").exists():
             directory = dev / "cdc_ncm"
             rx = int((directory/"rx_max").read_text())
@@ -280,6 +288,17 @@ def main():
 
     attach(0)
     require(not carrier(0), "false carrier before attaching the peer")
+    if HS:
+        # A SuperSpeed receiver sees each full High Speed packet as short.
+        # The two interfaces must enumerate but remain disconnected.
+        ss = next(int(l.split()[1]) for l in (VHCI/"status").read_text().splitlines() if l.startswith("ss"))
+        Side(bridge, 1, ss, high=False)
+        bind(1, high=False)
+        time.sleep(.15)
+        require(not bridge.fw.x[0x17ea] and not carrier(0) and not carrier(1), "false mixed-speed link")
+        print("Mixed ports stayed down")
+        bridge.sides[1].disconnect()
+        wait_for(bridge, lambda: ifaces[1] not in command("ip", "-n", names[1], "-br", "link"))
     attach(1)
     require(macs[0] != macs[1], "duplicate MAC")
     wait_for(bridge, connected)
@@ -292,9 +311,10 @@ def main():
         return
     test(names, ifaces)
     for p in (0, 1):
-        require("Speed: 2500Mb/s" in command(*ns(names[p], "ethtool", ifaces[p])), "missing speed event")
+        expected = "Speed: 200Mb/s" if HS else "Speed: 2500Mb/s"
+        require(expected in command(*ns(names[p], "ethtool", ifaces[p])), "missing speed event")
         addresses(p)
-    traffic(names, ifaces, 1500, 2**20)
+    traffic(names, ifaces, 1500, 2**23 if HS else 2**20)
     for p in (1, 0):
         # A configured device can lose its data alternate setting without
         # a physical disconnect. Send real SET_CONFIGURATIONs through Linux.
@@ -316,7 +336,7 @@ def main():
         wait_for(bridge, connected)
         traffic(names, ifaces, 1500, 2**19)
         print("Reconnected", names[p])
-    for mtu in (7500, 7628, bridge.fw.segment-14):
+    for mtu in (() if HS else (7500, 7628, bridge.fw.segment-14)):
         for name, iface in zip(names, ifaces):
             command("ip", "-n", name, "link", "set", iface, "mtu", str(mtu))
         traffic(names, ifaces, mtu, 2**20)

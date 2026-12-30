@@ -88,13 +88,13 @@ class Controller:
     def poll_link(self):
         self.iteration([])
 
-    def iteration(self, before, extra=()):
+    def iteration(self, before, extra=(), resume=0xb7f8):
         for addr in (0xfc01, 0xfe01, 0xfc8e, 0xfe8e):
             before.extend(write("xram", addr, [self.x[addr]]))
         results = [(0x17e8, 3), (0x1000, 16), (0x1400, 16), (0xfd50, 3)]
         outputs = [e for addr, count in results for e in read("xram", addr, count)]
         prev = self.x[0x17e8:0x17ea]
-        at, data = self.invoke(before, 0xb7f8 if self.rom else self.gates["poll"], [*outputs, *extra])
+        at, data = self.invoke(before, resume if self.rom else self.gates["poll"], [*outputs, *extra])
         require(at == (0xb7fe if self.rom else 0x42f0), "poll entry failed")
         for addr, count in results:
             self.x[addr:addr+count], data = data[:count], data[count:]
@@ -119,7 +119,19 @@ class Controller:
                       *write("xram", 0xfd2f + p*0x200, [0]), *write("xram", 0xfc0a + p*0x200, [9]),
                       *write("xram", 0xfc01 + p*0x200, [self.x[0xfc01 + p*0x200]]),
                       f"set bit IE{p} 1", "run 0xdf00 0xdf08"]
-            code, *reply = self.iteration(before, read("xram", status, 1) + read("xram", fifo, response))
+            first = []
+            resume = 0xb7f8
+            if (self.x[0xfc01+0x200*p] == 0x81 and response >= 64 and
+                    setup[:3] == b"\x80\x06\0" and setup[3] in (2, 7)):
+                # Capture the 64-byte first packet before the ROM reuses
+                # its FIFO window. Model completion by setting status bit 5.
+                resume = 0x7f56 if p else 0x7fbe
+                pc, *first = self.run([*before, f"run 0xb7f8 {resume:#x}"], ["PC", *read("xram", fifo, 64)])
+                require(pc == resume, "expected USB 2 EP0 continuation")
+                before = write("xram", status+3, [0x20])
+            fields = read("xram", status, 1) + read("xram", fifo, response-len(first))
+            code, *reply = self.iteration(before, fields, resume)
+            reply = first + reply
         if code == 0x26:
             return 255, None
         # 0056 dispatches SET_ISOCH_DELAY to a no-op (00b0 -> 0765).
@@ -128,7 +140,7 @@ class Controller:
         require(code in (0x20, 0x21) or delay, f"unexpected EP0 status {code:#x} for {setup.hex()}")
         if setup[:2] == b"\x80\x06" and reply:
             # Infer the simulated transfer boundary from the USB header.
-            size = int.from_bytes(reply[2:4], "little") if setup[3] in (2, 15) and len(reply) >= 4 else reply[0]
+            size = int.from_bytes(reply[2:4], "little") if setup[3] in (2, 7, 15) and len(reply) >= 4 else reply[0]
             reply = reply[:size]
         return len(reply), bytes(reply)
 

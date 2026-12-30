@@ -46,6 +46,36 @@ class Sim:
         else:
             self.check("iram", 3, [port, 0, response, 0x17, 0])
 
+    def usb2(self, usb3_config):
+        # Form a separate expected byte string by retaining only the
+        # interface descriptors and the three non-companion endpoints.
+        config = bytearray(usb3_config[:62] + usb3_config[68:93] + usb3_config[99:106])
+        config[2] = 94
+        config[8] = 48
+        config[44:46] = (1514).to_bytes(2, "little")
+        require(len(config) == 94 and config[-7:-4] == b"\x07\x05\x89", "invalid HS configuration")
+        for port, reg in enumerate((0xfc01, 0xfe01)):
+            self.write("xram", reg, [0x81])
+            self.setup(port, "80 06 00 01 00 00 12 00", 18)
+            self.check("xram", 0x1700, bytes.fromhex("12 01 00 02 ef 02 01 40 11 07 00 75 00 01 00 02 03 01"))
+            self.setup(port, "80 06 00 06 00 00 0a 00", 10)
+            self.check("xram", 0x1700, bytes.fromhex("0a 06 00 02 ef 02 01 40 01 00"))
+            for kind, size in ((2, 512), (7, 64)):
+                config[1] = kind
+                config[-10:-8] = config[-3:-1] = size.to_bytes(2, "little")
+                self.setup(port, f"80 06 00 {kind:02x} 00 00 ff 00", 94)
+                self.check("xram", 0x1700, config)
+            self.setup(port, "01 0b 01 00 01 00 00 00", 0)
+            self.run(self.names["poll_entry"], 0x42f0)
+            self.check("xram", 0x17ea, [port])
+        for src in (0x1000, 0x1400):
+            self.check("xram", src, bytes.fromhex("a1 2a 00 00 00 00 08 00 00 c2 eb 0b 00 c2 eb 0b"))
+        self.run(self.names["poll_entry"], 0x42f0)
+        self.write("xram", 0xfe01, [0x82])
+        self.run(self.names["poll_entry"], 0x42f0)
+        self.check("xram", 0x17ea, [0])
+        self.check("xram", 0x1000, bytes.fromhex("a1 00 00 00 00 00 00 00"))
+
     def exercise(self):
         self.write("sfr", 0x81, [0xd4])
         self.write("iram", 0x1f, [0xa1])
@@ -107,6 +137,7 @@ class Sim:
         self.check("xram", 0x1000, bytes.fromhex("a1 00 00 00 00 00 00 00"))
         self.check("xram", 0x17ea, [0])
         if self.standalone:
+            self.usb2(bytes(code[cfg+i] for i in range(112)))
             data = standalone_patch(Path("."), bytes(range(6)))
             require(len(data) == 8192 and data[-4:] == b"JUMP", "standalone header error")
             # Controller reset runs in interrupt bank 1. The C wrapper must

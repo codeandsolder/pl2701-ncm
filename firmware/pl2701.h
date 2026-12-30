@@ -15,6 +15,13 @@ volatile uint8_t *register_address(int addr);
 
 extern XDATA uint8_t pending[2];
 
+#ifdef STANDALONE
+/* Low bits of FC01/FE01 in the mask ROM's controller speed checks.
+ * Zero also occurs on unplug, so do not claim carrier at full speed. */
+enum { USB_HS = 1, USB_SS = 2 };
+#define USB_SPEED(port) ((uint8_t)(REG((port) ? 0xfe01 : 0xfc01) & 3))
+#endif
+
 void load_region(void);
 uint8_t readback(void);
 void provision(void);

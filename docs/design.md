@@ -32,9 +32,9 @@ SDCC uses large-model storage so additional variables go into XDATA. [link.py](.
 |---|---:|---:|
 | Measured lab revision, `bench-irq8` | 2,116 B | 134 B |
 | Current lab revision | 2,233 B | 133 B |
-| Standalone model | 2,189 B | 134 B |
+| Standalone model, including USB 2 descriptors | 2,869 B | 141 B |
 
-Lab sizes exclude the three new three-byte jumps. The standalone count excludes the boot metadata and jump table. Sizes also exclude fixed-address scratch, hardware buffers and ROM stack usage. In the Ubuntu 24.04 SDCC 4.2 build the current lab and standalone code use 2,370 and 2,323 bytes respectively.
+Lab sizes exclude the three new three-byte jumps. The standalone count excludes the boot metadata and jump table. Sizes also exclude fixed-address scratch, hardware buffers and ROM stack usage. In the Ubuntu 24.04 SDCC 4.2 build the current lab and standalone code use 2,370 and 3,045 bytes respectively.
 
 [abi.asm](../firmware/abi.asm) is a small shim, 86 bytes in the lab and 62 bytes standalone. R4 carries the ROM's controller offset (0 for FC, 2 for FE). R7 carries the event. SDCC takes a byte in DPL. The ROM send routine at 7EFD takes a port in R3, a length in R4:R5 and an XDATA address in R6:R7. STALL goes to 67E7. In the lab only, the V9b diagnostic request takes a direct branch before any C code. The remaining firmware is C.
 
@@ -54,7 +54,8 @@ Lab sizes exclude the three new three-byte jumps. The standalone count excludes 
 - Configuration 1 contains a CDC-NCM communications interface and a data interface with alt 0 and alt 1. Bulk OUT 08 arrives as IN 89 at the peer. Interrupt IN 81 reports speed and carrier. The nominal speed of 2.5 Gbit/s in each direction is a link hint.
 - The default uses NTB16, no CRC or optional controls, equal receive and transmit maxima, four-byte alignment, 15,360-byte blocks and up to 10 frames. Requests for an incompatible receive limit stall. The firmware cannot repack a block to fit a smaller peer. Use identical MTUs on both hosts.
 - A 1500-byte IP packet takes 1,514 bytes with Ethernet headers. Linux reserves 12 bytes for NTH16 and 52 bytes for NDP16 with ten slots and a terminator. Ten aligned full frames take 15,224 bytes including that space. The block closes at the frame limit, avoiding a queued remainder on the Linux TX timer path. See the [queue test](../RESULTS.md#linux-transmit-queue-stress-test). Jumbo packets can still reach the byte limit first. The maximum segment of 8,192 bytes permits up to MTU 8,178 where the host supports it.
-- Both data interfaces must be at alt 1 and both speed fields must be 2 for carrier. On a transition the firmware resets both FIFO directions and selects the measured primary allocation. On reset or physical speed loss it clears the affected alternate setting. DMA work for the interrupt endpoint is bounded and retried on later iterations.
+- Both interfaces must be at alt 1 and the speed fields must match for carrier. The RAM build accepts SuperSpeed only. On a transition the firmware resets both FIFO directions and selects the measured primary allocation. On reset or physical speed loss it clears the affected alternate setting. DMA work for the interrupt endpoint is bounded and retried on later iterations.
+- The standalone version also accepts two High Speed ports. Its 94-byte [USB 2 configuration](https://eater.net/downloads/usb_20.pdf#page=292) omits companion descriptors, uses 512-byte bulk packets and caps MTU at 1500. EP0 sends the configuration in two packets of 64 and 30 bytes. The simulated driver checks a nominal 200 Mbit/s hint. This is not a measured rate. Mixed speeds stay down because a 512-byte packet would terminate a SuperSpeed receive prematurely. The chip also reports zero in the speed field when a port disconnects, so the model keeps Full Speed carrier down.
 - The MAC seed is the first six bytes of SHA-256 of the USB serial in ASCII. The lab loader uses the pinned serial hash. The standalone packer reads the serial string from the board header. Synthetic tests use a fixed seed. The firmware sets the locally administered bit, clears the multicast bit and assigns the last bit to the controller number.
 
 ## Verification levels

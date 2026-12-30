@@ -137,6 +137,60 @@ static void test_board(void) {
         assert(events[controller] == 2 && events[1 - controller] == 0x8a);
     }
 }
+
+static void test_usb2(void) {
+    const uint8_t open[] = {1, 11, 1, 0, 1, 0, 0, 0};
+    const uint8_t speed[] = {0, 0xc2, 0xeb, 0x0b, 0, 0xc2, 0xeb, 0x0b};
+    const uint8_t get[] = {0x80, 6, 0, 1, 0, 0, 255, 0};
+    bus_event(2);
+    bus_event(9);
+    poll_link();
+    for (uint8_t high = 0; high < 2; ++high) {
+        xram[0xfc01] = (uint8_t)(0x80 + high);
+        memcpy(setup, get, sizeof get);
+        assert(handle_setup(0) == 18 && payload[3] == 2 && payload[7] == 64);
+        assert(handle_setup(1) == 18 && payload[3] == 3 && payload[7] == 9);
+        setup[3] = 15;
+        assert(handle_setup(0) == NCM_STALL);
+        setup[3] = 6;
+        assert(handle_setup(0) == 10 && payload[1] == 6 && payload[7] == 64);
+        for (uint8_t other = 0; other < 2; ++other) {
+            uint8_t bulk = 0;
+            setup[3] = other ? 7 : 2;
+            assert(handle_setup(0) == 94 && payload[1] == setup[3] && payload[2] == 94);
+            assert(payload[8] == 48);
+            assert(payload[44] + 256 * payload[45] == 1514);
+            for (unsigned pos = 0; pos < 94; pos += payload[pos]) {
+                const uint8_t *d = &payload[pos];
+                assert(d[0] >= 2 && pos + d[0] <= 94 && d[1] != 0x30);
+                if (d[1] == 5 && d[3] == 2) {
+                    ++bulk;
+                    assert(d[4] + 256 * d[5] == (high != other ? 512 : 64));
+                }
+            }
+            assert(bulk == 2);
+        }
+    }
+
+    memcpy(setup, open, sizeof open);
+    assert(!handle_setup(0) && !handle_setup(1));
+    poll_link();
+    assert(!xram[0x17ea]); /* mixed HS/SS */
+    bus_event(9);
+    xram[0xfe01] = 0x81;
+    poll_link();
+    assert(!xram[0x17ea] && !handle_setup(1));
+    poll_link();
+    assert(xram[0x17ea] && !memcmp(XADDR(0x1008), speed, sizeof speed));
+    poll_link();
+    assert(xram[0x1002] == 1 && xram[0x1402] == 1);
+    xram[0xfc01] = 0x82;
+    poll_link();
+    assert(!xram[0x17ea] && !xram[0x1002] && !xram[0x1402]);
+    xram[0xfc01] = 0x80;
+    poll_link();
+    assert(!ncm_link());
+}
 #else
 static void test_readback(void) {
     const uint8_t page[] = {0xc0, 0xf6, 0, 0, 0, 0, 64, 0};
@@ -191,10 +245,12 @@ static void test_loader(void) {
 #endif
 
 int main(void) {
+    xram[0xfc01] = xram[0xfe01] = 0x82;
     test_setup();
     test_carrier();
 #ifdef STANDALONE
     test_board();
+    test_usb2();
     puts("standalone descriptors, carrier and DMA recovery checks passed");
 #else
     test_readback();

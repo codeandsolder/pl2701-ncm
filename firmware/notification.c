@@ -13,6 +13,14 @@ uint8_t ncm_notification(uint8_t speed) {
     for (i = 0; i < sizeof change; i++) {
         payload[i] = change[i];
     }
+#ifdef STANDALONE
+    if (speed == 2) {
+        /* Nominal HS duplex hint of 200,000,000 bps each way. */
+        payload[9] = payload[13] = 0xc2;
+        payload[10] = payload[14] = 0xeb;
+        payload[11] = payload[15] = 0x0b;
+    }
+#endif
     if (speed) {
         return sizeof change;
     }
