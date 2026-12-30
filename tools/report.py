@@ -112,7 +112,8 @@ def queue_trials(path):
             [(t, i) for t in (400, 40, 5) for i in range(12)], "missing queue test")
     require(len({(r["kernel"], r["frames"]) for r in rows}) == 1, "mixed log")
     for r in rows:
-        require(r["offered"] == r["received"] + r["missing"] == 512 and
+        expected = 128 if r["frames"] in (7, 40) else 512
+        require(r["offered"] == r["received"] + r["missing"] == expected and
                 r["held"] > 0 and r["drops"] == r["missing"], "unexplained frame count")
     return rows
 

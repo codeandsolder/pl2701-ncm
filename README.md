@@ -14,7 +14,7 @@ There is an unresolved hardware failure. After many firmware switches and diagno
 |---|---|---|
 | Git tag `bench-irq8` | On-chip mask ROM and resident V9b lab patch | Physical dual-controller loopback. Two separate 8-byte speed packets. |
 | `make image` | Same ROM and V9b, with a guarded host-side installer | Current C control path, single 16-byte speed packet. Tested with native mocks, 8051 simulation and Linux USB/IP. Physical retest pending. |
-| `make large-sim` | Separate V9b lab build with 60 KiB blocks | Both Linux guests sent full blocks with host tuning. Physical speed and reliability are unknown. |
+| `make large-sim`, `make jumbo-sim` | Separate V9b lab builds with 60 KiB blocks | 40 frames for standard MTU or 7 frames for jumbo. Requires host tuning. Physical speed and reliability are unknown. |
 | `make standalone` | Mask ROM entry points and the board's original settings | Independent C code and jump table. Runs against the captured mask ROM in simulation and with a Linux guest. No V9b request or firmware update endpoint. No physical test or flash installer. |
 
 The sparse Intel HEX files in `build/` are **not flash images**. No vendor firmware, bootloader or proprietary application is distributed. The [MIT license](LICENSE) covers this project's code.
@@ -31,8 +31,8 @@ make size sim adapter-sim standalone-sim loader-test
 - `test` runs native control and hardware-register tests. `wire` only compiles the separate raw transport tester.
 - `size` and `sim` measure and execute a small-model unit test. The actual firmware uses the large memory model. `adapter-sim` and `standalone-sim` build and run those linked 8051 programs.
 - `loader-test` tests interrupted installation, restoration and identity checks with a simulated cable.
-- `make vm-test-large` tests the optional 60 KiB setting, including 61,440-byte transfers in both directions. Run it on the same host as the other guest tests.
-- `make vm-test-queues` compares the 10- and 12-frame profiles under backpressure. It uses Python 3.12+ and a guest kernel with tracefs, the function graph tracer and byte queue limits. The guest pauses USB completions. All tracing and queue settings are confined to the guest.
+- `make vm-test-large` and `make vm-test-jumbo` test the optional 60 KiB settings. They adjust the driver's TX limit on both simulated interfaces.
+- `make vm-test-queues` compares the 10- and 12-frame profiles under backpressure. `make vm-test-queues-jumbo` compares the 7- and 40-frame profiles at MTU 8178. These tests use Python 3.12+ and a guest kernel with tracefs, the function graph tracer and byte queue limits. The guest pauses USB completions. All tracing and queue settings are confined to the guest.
 - `make vm-test` or `make vm-test-standalone` boots a diskless Linux guest with a pair of simulated SuperSpeed ports. Linux sends requests to the linked 8051 firmware in uCsim. The guest checks driver binding, link state, scoped IPv6, UDP, TCP, reconnects and jumbo frames. This test needs a local x86-64 kernel and userspace matching [tests/vm.py](tests/vm.py), including QEMU, bsdcpio, iproute2, ethtool, ping and the vhci_hcd and cdc_ncm modules. Set `TEST_KERNEL` to an installed release to test a different kernel.
 - `make vm-test-hs` enumerates the standalone firmware at USB High Speed, first with a mismatched peer and then with both plugs at 480M. Supply `V9B` to execute both EP0 packets of the USB 2 configuration through the original mask ROM.
 - With the owner's known 64 KiB CODE capture, `make rom-sim rom-soak vm-test-rom V9B=/absolute/path/to/lab-code.bin` also exercises mask-ROM startup, concurrent EP0 requests, timer interrupts and Linux enumeration through the ROM. The soak runs 131,072 reads by default. Supply `TEST_BOARD=/absolute/path/to/nor-16m.bin` to exercise this cable's original settings and serial in the SPI model. Otherwise the tests use a synthetic board. See [test boundaries](docs/design.md).

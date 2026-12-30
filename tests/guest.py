@@ -17,6 +17,7 @@ from fixture import command, ns, require
 VHCI = Path("/sys/devices/platform/vhci_hcd.0")
 HS = Path("/high-speed").exists()
 PACKET = 512 if HS else 1024
+LARGE = Path("/large").exists() or Path("/jumbo").exists()
 # Stand-ins for board descriptors provided by the immutable ROM.
 DEVICE = bytes.fromhex("12 01 00 03 ef 02 01 09 11 07 00 75 00 01 01 02 03 01")
 BOS = bytes.fromhex("05 0f 16 00 02 07 10 02 02 00 00 00 0a 10 03 00 0e 00 01 0a ff 07")
@@ -258,7 +259,7 @@ def main():
         require(driver == "cdc_ncm", "missing NCM")
         status, = json.loads(command("ip", "-j", "-d", "link", "show", "dev", iface))
         require(status["max_mtu"] == (1500 if high else 8178), "wrong driver MTU limit")
-        if Path("/large").exists():
+        if LARGE:
             directory = dev / "cdc_ncm"
             rx = int((directory/"rx_max").read_text())
             print("Host NTB limits", rx, int((directory/"tx_max").read_text()))
@@ -344,7 +345,7 @@ def main():
     print("Forwarded NTBs", [s.blocks for s in bridge.sides])
     print("Checked Ethernet frames", [s.frames for s in bridge.sides])
     print("Maximum NTB sizes", [s.biggest for s in bridge.sides])
-    if Path("/large").exists():
+    if LARGE:
         require(all(s.biggest > 16384 for s in bridge.sides), "large transfers were not exercised")
     require(not bridge.error, "bridge failed")
     for side in tuple(bridge.sides):

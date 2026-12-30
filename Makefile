@@ -43,21 +43,27 @@ vm-test-standalone: standalone
 vm-test-hs: standalone
 	TEST_HS=1 python3 -B tests/vm.py "$(SIM)" standalone $(if $(V9B),"$(abspath $(V9B))")
 
-.PHONY: large-sim vm-test-large vm-test-queues
+.PHONY: large-sim jumbo-sim vm-test-large vm-test-jumbo vm-test-queues vm-test-queues-jumbo
 large-sim: build/large/active.ihx
 	cd build/large && python3 -B ../../tools/sim.py "$(SIM)"
 
-build/large/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/*.c firmware/*.h tools/link.py tools/image.py | build
-	mkdir -p build/large
-	cd build/large && python3 -B ../../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS) -DNCM_NTB_BYTES=61440 -DNCM_FRAMES=40
+jumbo-sim: build/jumbo/active.ihx
+	cd build/jumbo && python3 -B ../../tools/sim.py "$(SIM)"
+
+PATCH_INPUTS = Makefile firmware/abi.asm firmware/regions.def firmware/*.c firmware/*.h tools/link.py tools/image.py
+build/large/active.ihx: PROFILE = -DNCM_NTB_BYTES=61440 -DNCM_FRAMES=40
+build/jumbo/active.ihx: PROFILE = -DNCM_NTB_BYTES=61440 -DNCM_FRAMES=7
+build/twelve/active.ihx: PROFILE = -DNCM_FRAMES=12
+build/standalone/active.ihx: PROFILE = --standalone
+build/large/active.ihx build/jumbo/active.ihx build/twelve/active.ihx build/standalone/active.ihx: $(PATCH_INPUTS) | build
+	mkdir -p $(@D)
+	cd $(@D) && python3 -B ../../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS) $(PROFILE)
 
 vm-test-large: large-sim
 	python3 -B tests/vm.py "$(SIM)" large
 
-# Reference profile for testing a byte-limited vs frame-limited NTB.
-build/twelve/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/*.c firmware/*.h tools/link.py tools/image.py | build
-	mkdir -p build/twelve
-	cd build/twelve && python3 -B ../../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS) -DNCM_FRAMES=12
+vm-test-jumbo: jumbo-sim
+	python3 -B tests/vm.py "$(SIM)" jumbo
 
 vm-test-queues: image build/twelve/active.ihx
 	TEST_QUEUES=1 python3 -B tests/vm.py "$(SIM)" twelve
@@ -65,6 +71,13 @@ vm-test-queues: image build/twelve/active.ihx
 	TEST_QUEUES=1 python3 -B tests/vm.py "$(SIM)"
 	cp build/guest.log build/queue-10.log
 	python3 -B tools/report.py --queues build/queue-12.log build/queue-10.log
+
+vm-test-queues-jumbo: build/large/active.ihx build/jumbo/active.ihx
+	TEST_QUEUES=1 python3 -B tests/vm.py "$(SIM)" large
+	cp build/guest.log build/queue-40.log
+	TEST_QUEUES=1 python3 -B tests/vm.py "$(SIM)" jumbo
+	cp build/guest.log build/queue-7.log
+	python3 -B tools/report.py --queues build/queue-40.log build/queue-7.log
 
 vm-test-rom: standalone
 	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }
@@ -92,7 +105,7 @@ wire: | build
 .PHONY: image adapter-sim loader-test
 image: build/active.ihx
 
-build/active.ihx: Makefile firmware/abi.asm firmware/regions.def firmware/*.c firmware/*.h tools/link.py tools/image.py | build
+build/active.ihx: $(PATCH_INPUTS) | build
 	cd build && python3 -B ../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS)
 
 adapter-sim: image
@@ -106,10 +119,6 @@ standalone: build/standalone/active.ihx
 
 standalone-sim: standalone
 	cd build/standalone && python3 -B ../../tools/sim.py "$(SIM)" --standalone
-
-build/standalone/active.ihx: Makefile firmware/abi.asm firmware/*.c firmware/*.h tools/link.py tools/image.py | build
-	mkdir -p build/standalone
-	cd build/standalone && python3 -B ../../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS) --standalone
 
 rom-sim: image standalone
 	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }

@@ -108,3 +108,18 @@ All missing sequence numbers matched the Linux sender's TX drop counts. At 400 �
 This is a way to cause and avoid a specific Linux transmit drop. It does not show that every earlier drop on hardware had that cause. Jumbo frames, different kernels and memory pressure may still cause drops. Only one of the guest's two directions was stressed. No traffic left the VM.
 
 To reproduce, run `TEST_KERNEL=installed-kernel-release make vm-test-queues`. Save `build/queue-12.log` and `build/queue-10.log` separately for each kernel. Run `python3 -B tools/report.py --queues --csv` with those four logs to regenerate the table. The precise counts depend on scheduling. The test checks numbered payloads and fails if the 10-frame profile loses a frame.
+
+### Jumbo queue stress test
+
+The 10-frame cap cannot prevent the byte limit being reached first with large datagrams. The 15 KiB build continued to show occasional TX drops in the guest at jumbo MTUs. For jumbo testing with Linux `--full-ntb`, a 60 KiB transfer can hold seven complete 8,192-byte Ethernet frames. Both guest kernels forwarded 57,422-byte NTBs in both directions with the seven-frame profile. There is no physical throughput measurement of this mode yet.
+
+The same stress test at MTU 8178 used 128 frames per burst. Each condition offered 1,536 frames. Both hosts were configured for full-size transfers. The transmitter reached seven outstanding USB transfers. See [the jumbo data](results/queues-jumbo.csv).
+
+| Guest kernel | Frame limit | Missing at 400 µs | Missing at 40 µs | Missing at 5 µs |
+|---|---:|---:|---:|---:|
+| 7.3.1 | 40 | 14 | 47 | 146 |
+| 7.3.1 | 7 | 0 | 0 | 0 |
+| 6.18.55 LTS | 40 | 22 | 83 | 175 |
+| 6.18.55 LTS | 7 | 0 | 0 | 0 |
+
+Use `make vm-test-queues-jumbo` and the same report command with `build/queue-40.log` and `build/queue-7.log` from each kernel. This is a stress case for Linux transmit queues. The 40-frame image remains useful at MTU 1500, where forty full-size frames fit.

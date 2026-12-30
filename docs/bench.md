@@ -71,7 +71,9 @@ For paced IPv4 UDP, `--udp-mbps 2000 --directions both` offers 2,000 Mbit/s per 
 
 Use a new filename for each benchmark. `--tx-timer-usecs` and `--min-tx-pkt` temporarily change the Linux driver's settings. The default benchmark leaves them alone. `--streams` controls parallel TCP flows and `--mtu` sets both endpoints. `tools/report.py --csv` prints one row per trial. To measure a reference after restoration, use the same commands with driver `rndis_host` and a new filename.
 
-For the separate Linux-only experiment, `make large-sim` builds an alternative IHX and map in `build/large`. Use that directory for both installation and rollback. `tools/check.py --full-ntb` and `tools/bench.py cdc_ncm --full-ntb` set TX to the advertised size only after checking both receive limits. This is a temporary setting on both network interfaces. The Linux hosts in the guest requested smaller receive blocks at probe, got a STALL and retained the full 61,440-byte receive buffers. They defaulted to 16,385-byte sends until explicitly changed. This experiment requires the two specified hosts and driver behavior. Leave the standard build at 15 KiB for normal testing.
+There are two separate Linux-only experiments. `make large-sim` builds a 40-frame IHX and map in `build/large` for standard MTU. `make jumbo-sim` builds a 7-frame image in `build/jumbo` for jumbo MTUs through 8178. Use the chosen directory for both installation and rollback.
+
+For either experiment, `tools/check.py --full-ntb` and `tools/bench.py cdc_ncm --full-ntb` set TX to the advertised size only after checking both receive limits. This is a temporary setting on both network interfaces. The Linux hosts in the guest requested smaller receive blocks at probe, got a STALL and retained the full 61,440-byte receive buffers. They defaulted to 16,385-byte sends until explicitly changed. Both experiments require this driver behavior. Leave the standard build at 15 KiB for normal use.
 
 ```sh
 sudo build/venv/bin/python -B tools/live.py "$reference" restore --build "$image"

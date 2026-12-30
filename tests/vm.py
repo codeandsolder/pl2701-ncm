@@ -47,7 +47,7 @@ def prepare(root):
             program(root, path)
     program(root, Path(shutil.which(sys.argv[1]) or sys.argv[1]), "s51")
     variant = sys.argv[2] if len(sys.argv) > 2 else "."
-    if variant not in (".", "standalone", "large", "twelve"):
+    if variant not in (".", "standalone", "large", "jumbo", "twelve"):
         sys.exit("unknown firmware variant")
     build = ROOT / "build" / variant
     if len(sys.argv) > 3:

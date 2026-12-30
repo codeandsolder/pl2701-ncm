@@ -11,7 +11,6 @@ from fixture import command, ns, require
 
 TRACE = Path("/sys/kernel/tracing")
 TYPE = 0x88b5  # local experimental EtherType, stays inside the diskless VM
-COUNT = 512
 REPEATS = 12
 
 
@@ -43,15 +42,19 @@ def packet_socket(name, iface, mac):
 
 def experiment(bridge, names, ifaces, macs):
     require(Path("/run/firmware-test-guest").read_text().strip() == "pl2701", "test guest only")
+    ntb, divisor, remainder, alignment, frames = bridge.fw.limits
+    require((divisor, remainder, alignment) == (4, 0, 4), "unexpected alignment")
+    require((ntb, frames) in ((15360, 10), (15360, 12), (61440, 7), (61440, 40)), "wrong firmware")
+    mtu, count = (8178, 128) if ntb == 61440 else (1500, 512)
+    padding = bytes(mtu-4)
     for name, iface in zip(names, ifaces, strict=True):
+        command("ip", "-n", name, "link", "set", iface, "mtu", str(mtu))
         command(*ns(name, "sh", "-ec", f"echo 1 >/proc/sys/net/ipv6/conf/{iface}/disable_ipv6"))
         # Raise BQL only inside the VM so we reach the driver's own URB cap.
         base = f"/sys/class/net/{iface}/queues/tx-0/byte_queue_limits"
         command(*ns(name, "sh", "-ec", f"cd {base}; echo 1048576 >limit_min; echo 1048576 >limit"))
     time.sleep(.1)
     tracer()
-    frames = bridge.fw.limits[-1]
-    require(bridge.fw.limits[:4] == (15360, 4, 0, 4) and frames in (10, 12), "wrong firmware")
     out = bridge.sides[0]
     received = []
 
@@ -63,7 +66,7 @@ def experiment(bridge, names, ifaces, macs):
         for i in range(ndp+8, ndp+length-4, 4):
             start, size = struct.unpack_from("<HH", data, i)
             if data[start+12:start+14] == TYPE.to_bytes(2, "big"):
-                require(size == 1514 and data[start+18:start+size] == bytes(1496), "damaged frame")
+                require(size == mtu+14 and data[start+18:start+size] == padding, "damaged frame")
                 received.append(int.from_bytes(data[start+14:start+18], "big"))
 
     out.observe = observe
@@ -71,7 +74,7 @@ def experiment(bridge, names, ifaces, macs):
     with sock:
         # Let the first completion update the byte queue limit.
         for _ in range(20):
-            sock.sendto(bytes(1500), peer)
+            sock.sendto(bytes(mtu), peer)
         time.sleep(.1)
         require(len(received) == 20, "failed to warm up queue")
         for timer in (400, 40, 5):
@@ -84,10 +87,10 @@ def experiment(bridge, names, ifaces, macs):
                 (TRACE / "tracing_on").write_text("1")
                 with bridge.lock:
                     out.hold = True
-                first = iteration*COUNT
-                indexes = range(first, first+COUNT)
+                first = iteration*count
+                indexes = range(first, first+count)
                 for i in indexes:
-                    sock.sendto(i.to_bytes(4, "big") + bytes(1496), peer)
+                    sock.sendto(i.to_bytes(4, "big") + padding, peer)
                 time.sleep(.025)
                 held = len(out.out)
                 during = snapshot(names, ifaces)[0]
@@ -106,12 +109,12 @@ def experiment(bridge, names, ifaces, macs):
 
                 missing = sorted(set(indexes)-set(received))
                 require(held and received == sorted(set(received)) and
-                        len(received)+len(missing) == COUNT, "queue stopped or reordered data")
-                require(not missing or frames == 12, f"frame-limited test lost {len(missing)} frames")
+                        len(received)+len(missing) == count, "queue stopped or reordered data")
+                require(not missing or frames in (12, 40), f"frame-limited test lost {len(missing)} frames")
                 delta = {k: v-before["driver"][k] for k, v in during["driver"].items()}
                 print("QUEUE", json.dumps(dict(
                     kernel=os.uname().release, frames=frames, timer=timer, iteration=iteration,
-                    offered=COUNT, held=held, received=len(received), missing=len(missing),
+                    offered=count, held=held, received=len(received), missing=len(missing),
                     first_missing=missing[0]-first if missing else None,
                     drops_held=drops(during), drops=drops(after), ntbs=delta["tx_ntbs"],
                     byte_limit=delta["tx_reason_ntb_full"], frame_limit=delta["tx_reason_max_datagram"],
