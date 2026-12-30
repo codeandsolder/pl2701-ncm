@@ -156,19 +156,35 @@ static void test_usb2(void) {
         assert(handle_setup(0) == 10 && payload[1] == 6 && payload[7] == 64);
         for (uint8_t other = 0; other < 2; ++other) {
             uint8_t bulk = 0;
+            uint8_t config[94];
             setup[3] = other ? 7 : 2;
-            assert(handle_setup(0) == 94 && payload[1] == setup[3] && payload[2] == 94);
-            assert(payload[8] == 48);
-            assert(payload[44] + 256 * payload[45] == 1514);
-            for (unsigned pos = 0; pos < 94; pos += payload[pos]) {
-                const uint8_t *d = &payload[pos];
-                assert(d[0] >= 2 && pos + d[0] <= 94 && d[1] != 0x30);
+            setup[6] = 255;
+            xram[0xfc37] = 0x80;
+            assert(handle_setup(0) == NCM_STALL);
+            xram[0xfc37] = 0x20;
+            assert(handle_setup(0) == 30);
+            memcpy(config, XADDR(0xf000), 64);
+            memcpy(config + 64, payload, 30);
+            assert(config[1] == setup[3] && config[2] == 94 && config[8] == 48);
+            assert(config[44] + 256 * config[45] == 1514);
+            for (unsigned pos = 0; pos < sizeof config; pos += config[pos]) {
+                const uint8_t *d = &config[pos];
+                assert(d[0] >= 2 && pos + d[0] <= sizeof config && d[1] != 0x30);
                 if (d[1] == 5 && d[3] == 2) {
                     ++bulk;
                     assert(d[4] + 256 * d[5] == (high != other ? 512 : 64));
                 }
             }
             assert(bulk == 2);
+            for (uint8_t n = 0; n < 96; ++n) {
+                setup[6] = n;
+                xram[0xfc37] = n <= 64 ? 0 : 0x20;
+                size_t size = n < sizeof config ? n : sizeof config;
+                size_t prefix = size > 64 ? 64 : 0;
+                assert(handle_setup(0) == size - prefix);
+                assert(!memcmp(config, XADDR(0xf000), prefix));
+                assert(!memcmp(config + prefix, payload, size - prefix));
+            }
         }
     }
 

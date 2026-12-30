@@ -3,6 +3,22 @@
 
 enum { ROM_REQUEST = 254 };
 
+#ifdef STANDALONE
+/* The ROM's USB 2 continuation loops at 7F56 and 7FBE have no timeout.
+ * The two controllers share one main loop. Give up on a missing first
+ * packet completion so the other port and the next setup can proceed. */
+uint8_t wait_ep0(uint8_t port) {
+    volatile XDATA uint8_t *status = XADDR(port ? 0xfe37 : 0xfc37);
+    uint16_t left = 16384;
+    do {
+        if (*status & 0x20) {
+            return 1;
+        }
+    } while (--left);
+    return 0;
+}
+#endif
+
 uint8_t handle_setup(uint8_t port) {
     uint8_t i;
     if (setup[0] == 0x80 && setup[1] == 6) {

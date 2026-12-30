@@ -63,8 +63,14 @@ class Sim:
             for kind, size in ((2, 512), (7, 64)):
                 config[1] = kind
                 config[-10:-8] = config[-3:-1] = size.to_bytes(2, "little")
-                self.setup(port, f"80 06 00 {kind:02x} 00 00 ff 00", 94)
-                self.check("xram", 0x1700, config)
+                self.write("xram", reg+0x36, [0x80])
+                self.setup(port, f"80 06 00 {kind:02x} 00 00 40 00", 64)
+                self.check("xram", 0x1700, config[:64])
+                self.setup(port, f"80 06 00 {kind:02x} 00 00 ff 00", 255)
+                self.write("xram", reg+0x36, [0x20])
+                self.setup(port, f"80 06 00 {kind:02x} 00 00 ff 00", 30)
+                self.check("xram", 0xf000+0x200*port, config[:64])
+                self.check("xram", 0x1700, config[64:])
             self.setup(port, "01 0b 01 00 01 00 00 00", 0)
             self.run(self.names["poll_entry"], 0x42f0)
             self.check("xram", 0x17ea, [port])

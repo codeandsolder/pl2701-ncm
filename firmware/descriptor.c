@@ -44,6 +44,28 @@ static uint8_t usb2_config(uint8_t high) {
     payload[8] = 48; /* 96 mA in 2 mA units */
     return dst;
 }
+
+/* The 94-byte USB 2 configuration is the only multi-packet reply.
+ * Like the mask ROM, write 64 bytes to the controller's FIFO window.
+ * Let 7EFD send just the final packet so it never waits for a refill. */
+static uint8_t usb2_send(uint8_t port, uint8_t len) {
+    volatile XDATA uint8_t *fifo = XADDR(port ? 0xf200 : 0xf000);
+    uint8_t i;
+    if (len <= 64) {
+        return len;
+    }
+    for (i = 0; i < 64; ++i) {
+        fifo[i] = payload[i];
+    }
+    if (!wait_ep0(port)) {
+        return NCM_STALL;
+    }
+    len -= 64;
+    for (i = 0; i < len; ++i) {
+        payload[i] = payload[64 + i];
+    }
+    return len;
+}
 #endif
 
 uint8_t get_descriptor(uint8_t port) {
@@ -60,7 +82,7 @@ uint8_t get_descriptor(uint8_t port) {
                 speed ^= 1;
             }
             len = usb2_config(speed);
-            return RESPONSE_LENGTH(len);
+            return usb2_send(port, RESPONSE_LENGTH(len));
         }
         if (setup[3] == 6) {
             len = sizeof qualifier;

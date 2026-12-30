@@ -28,6 +28,7 @@ class RomSim(Sim):
 
     def __init__(self, mode, directory=None):
         self.boot = mode != "ram"
+        self.high_speed = False
         standalone = mode == "standalone"
         super().__init__(directory or Path("standalone" if standalone else "."), standalone)
 
@@ -133,8 +134,8 @@ class RomSim(Sim):
                 self.write("xram", base+0x37, [0 if out else 0x80])
                 self.interrupt(port, 9)
                 self.check("iram", 0x20+port, [flags[port]])
-                self.check("xram", base+0x42, [0x1e])
-                self.check("xram", base+0x82, [0x16])
+                self.check("xram", base+0x42, [0x1c if self.high_speed else 0x1e])
+                self.check("xram", base+0x82, [0x14 if self.high_speed else 0x16])
         if not self.boot:
             self.write("iram", 0x20, flags)
         self.loop()
@@ -150,6 +151,24 @@ class RomSim(Sim):
         if data is not None:
             self.submit({port: data}, out=True)
         self.check_replies({port: response})
+
+    def aborted_config(self):
+        """One HS host stops after the first packet. The peer must get its reply."""
+        self.high_speed = True
+        for port in (0, 1):
+            self.write("xram", 0xfc01 + (port << 9), [0x81])
+            self.interrupt(port, 1)
+            self.loop()
+            self.loop()
+        short = bytes.fromhex("80 06 00 02 00 00 09 00")
+        full = bytes.fromhex("80 06 00 02 00 00 ff 00")
+        header = bytes.fromhex("09 02 5e 00 02 01 00 80 30")
+        for port in (0, 1):
+            self.transfer(port, short.hex(), header)
+            self.submit({port: full, 1-port: short})
+            self.check("xram", 0xf000 + (port << 9), header)
+            self.check_replies({port: None, 1-port: header})
+            self.transfer(port, short.hex(), header)
 
     def exercise_rom(self, image):
         self.start(image)
@@ -255,5 +274,7 @@ if __name__ == "__main__":
                              ("standalone", original[:0xe000] + standalone_patch(Path("standalone"), SEED))):
             test = RomSim(mode)
             test.exercise_rom(merged)
+            if test.standalone:
+                test.aborted_config()
             path.write_text(intel_hex(merged))
             test.execute(sim, str(path), mode)

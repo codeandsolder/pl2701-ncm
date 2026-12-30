@@ -32,9 +32,9 @@ SDCC uses large-model storage so additional variables go into XDATA. [link.py](.
 |---|---:|---:|
 | Measured lab revision, `bench-irq8` | 2,116 B | 134 B |
 | Current lab revision | 2,233 B | 133 B |
-| Standalone model, including USB 2 descriptors | 2,869 B | 141 B |
+| Standalone model, including USB 2 descriptors | 3,066 B | 144 B |
 
-Lab sizes exclude the three new three-byte jumps. The standalone count excludes the boot metadata and jump table. Sizes also exclude fixed-address scratch, hardware buffers and ROM stack usage. In the Ubuntu 24.04 SDCC 4.2 build the current lab and standalone code use 2,370 and 3,045 bytes respectively.
+Lab sizes exclude the three new three-byte jumps. The standalone count excludes the boot metadata and jump table. Sizes also exclude fixed-address scratch, hardware buffers and ROM stack usage. In the Ubuntu 24.04 SDCC 4.2 build the current lab and standalone code use 2,370 and 3,243 bytes respectively.
 
 [abi.asm](../firmware/abi.asm) is a small shim, 86 bytes in the lab and 62 bytes standalone. R4 carries the ROM's controller offset (0 for FC, 2 for FE). R7 carries the event. SDCC takes a byte in DPL. The ROM send routine at 7EFD takes a port in R3, a length in R4:R5 and an XDATA address in R6:R7. STALL goes to 67E7. In the lab only, the V9b diagnostic request takes a direct branch before any C code. The remaining firmware is C.
 
@@ -47,9 +47,12 @@ Lab sizes exclude the three new three-byte jumps. The standalone count excludes 
 | 17E0–17E5 | Seed for two stable locally administered unicast MACs. |
 | 17E8–17EC | Interrupt counts, carrier and DMA timeout counter. |
 | 17EF–17F2 | Region index, V9b selector, auxiliary byte and latch. |
+| F000, F200 | EP0 controller FIFO windows in XDATA. These are separate from patch CODE. |
 | FCxx, FExx | Device controller register banks. FDxx and FFxx also contain shared and controller-specific registers. |
 
 ## Network behavior
+
+The mask ROM can spin forever on bit 5 of FC37 or FE37 between packets of a USB 2 descriptor. For the only multi-packet reply the standalone code now fills the first 64 bytes directly, waits at most 16,384 status reads and lets the ROM send the remaining 1–30 bytes. If the first completion never arrives, it stalls that request so the main loop can service both ports.
 
 - Configuration 1 contains a CDC-NCM communications interface and a data interface with alt 0 and alt 1. Bulk OUT 08 arrives as IN 89 at the peer. Interrupt IN 81 reports speed and carrier. The nominal speed of 2.5 Gbit/s in each direction is a link hint.
 - The default uses NTB16, no CRC or optional controls, equal receive and transmit maxima, four-byte alignment, 15,360-byte blocks and up to 10 frames. Requests for an incompatible receive limit stall. The firmware cannot repack a block to fit a smaller peer. Use identical MTUs on both hosts.

@@ -27,6 +27,7 @@ uint8_t readback(void);
 void provision(void);
 #ifdef STANDALONE
 void reset_controller(void);
+uint8_t wait_ep0(uint8_t port);
 #endif
 uint8_t get_descriptor(uint8_t port);
 uint8_t handle_setup(uint8_t port);

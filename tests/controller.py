@@ -23,8 +23,11 @@ class Controller:
         self.x = bytearray(65536)
         self.standalone = Path("/standalone").exists()
         self.rom = Path("/startup.cmd").exists()
-        self.gates = {key: int(addr, 16) for addr, key in re.findall(
-            r"^C:\s+([0-9a-fA-F]+)\s+_(\w+)_entry\s", Path("/active.map").read_text(), re.M)}
+        symbols = {key: int(addr, 16) for addr, key in re.findall(
+            r"^C:\s+([0-9a-fA-F]+)\s+_(\w+)\s", Path("/active.map").read_text(), re.M)}
+        self.gates = {k.removesuffix("_entry"): v for k, v in symbols.items() if k.endswith("_entry")}
+        if self.standalone:
+            self.wait_ep0 = symbols["wait_ep0"]
         self.sim = sp.Popen(["/s51", "-q", "-t", "52", "-c", "-", "/active.ihx"],
                             stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.STDOUT)
         if self.rom:
@@ -107,6 +110,11 @@ class Controller:
                     require(self.x[0xfd51:0xfd53] == bytes([size, 0]), "invalid interrupt DMA length")
         return data
 
+    def split(self, p, setup):
+        return (self.standalone and self.x[0xfc01+0x200*p] == 0x81 and
+                int.from_bytes(setup[6:8], "little") > 64 and
+                setup[:3] == b"\x80\x06\0" and setup[3] in (2, 7))
+
     def transfer(self, p, setup, data):
         # Model both controller events. Fire an actual external interrupt
         # so the ROM sets the proper setup-pending bits and endpoint modes.
@@ -121,11 +129,10 @@ class Controller:
                       f"set bit IE{p} 1", "run 0xdf00 0xdf08"]
             first = []
             resume = 0xb7f8
-            if (self.x[0xfc01+0x200*p] == 0x81 and response >= 64 and
-                    setup[:3] == b"\x80\x06\0" and setup[3] in (2, 7)):
+            if self.split(p, setup):
                 # Capture the 64-byte first packet before the ROM reuses
                 # its FIFO window. Model completion by setting status bit 5.
-                resume = 0x7f56 if p else 0x7fbe
+                resume = self.wait_ep0
                 pc, *first = self.run([*before, f"run 0xb7f8 {resume:#x}"], ["PC", *read("xram", fifo, 64)])
                 require(pc == resume, "expected USB 2 EP0 continuation")
                 before = write("xram", status+3, [0x20])
@@ -150,7 +157,11 @@ class Controller:
         before = write("iram", 1, [0xfe, 0, 0xfe, 2*p, 0])
         before.extend(write("xram", 0x100, setup))
         before.extend(write("xram", (0x168, 0x267)[p], data))
+        before.extend(write("xram", 0xfc01 + p*0x200, [self.x[0xfc01 + p*0x200]]))
         outputs = read("iram", 3, 5) + read("xram", 0x1700, 112)
+        if self.split(p, setup):
+            before.extend(write("xram", 0xfc37 + p*0x200, [0x20]))
+            outputs.extend(read("xram", 0xf000 + p*0x200, 64))
         at, reply = self.invoke(before, self.gates["setup"], outputs)
         regs = reply[:5]
         if at == (0x0056 if self.standalone else 0xff28):
@@ -160,6 +171,9 @@ class Controller:
         require(at == 0x7efd and regs[:2] == bytes([p, 0]) and regs[3:] == b"\x17\0",
                 "unexpected ROM send arguments")
         n = regs[2]
+        if self.split(p, setup):
+            require(n == min(94, int.from_bytes(setup[6:8], "little"))-64, "invalid config tail")
+            return n + 64, reply[-64:] + reply[5:5+n]
         return n, reply[5:5+n]
 
     def close(self):
