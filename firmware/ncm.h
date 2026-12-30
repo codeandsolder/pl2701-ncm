@@ -23,6 +23,7 @@ extern __xdata __at(0x0100) uint8_t setup[8];
 extern XDATA uint8_t setup[8];
 #endif
 extern XDATA uint8_t payload[NCM_CONFIG_LEN];
+uint8_t ncm_reply_length(uint8_t available);
 uint8_t ncm_control(uint8_t port, uint8_t out_len);
 void ncm_reset(uint8_t port);
 uint8_t ncm_link(void);

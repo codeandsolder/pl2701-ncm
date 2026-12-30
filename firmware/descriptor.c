@@ -1,5 +1,4 @@
 #include "pl2701.h"
-#define RESPONSE_LENGTH(n) (!setup[7] && setup[6] < (n) ? setup[6] : (n))
 
 #ifdef STANDALONE
 /* Only for this existing 0711:7500 device. Give each end a stable serial
@@ -82,22 +81,28 @@ uint8_t get_descriptor(uint8_t port) {
                 speed ^= 1;
             }
             len = usb2_config(speed);
-            return usb2_send(port, RESPONSE_LENGTH(len));
+            return usb2_send(port, ncm_reply_length(len));
         }
         if (setup[3] == 6) {
             len = sizeof qualifier;
             for (i = 0; i < len; ++i) {
                 payload[i] = qualifier[i];
             }
-            return RESPONSE_LENGTH(len);
+            return ncm_reply_length(len);
         }
     }
 #endif
     if (setup[3] == 2 && !setup[2]) {
-        for (i = 0; i < NCM_CONFIG_LEN; ++i) {
-            payload[i] = ncm_config[i];
+        /* One SuperSpeed packet. A reset can clear the ROM speed bit
+         * before 7EFD checks it, sending a long reply into its USB 2
+         * refill wait. Fill the FIFO here and pass only completion to
+         * the ROM. No other SuperSpeed reply exceeds 64 bytes. */
+        volatile XDATA uint8_t *fifo = XADDR(port ? 0xf200 : 0xf000);
+        len = ncm_reply_length(NCM_CONFIG_LEN);
+        for (i = 0; i < len; ++i) {
+            fifo[i] = ncm_config[i];
         }
-        len = NCM_CONFIG_LEN;
+        return 0;
     } else if (setup[3] == 3 && setup[2] == NCM_MAC_INDEX) {
         len = ncm_mac_string(port, XADDR(0x17e0));
 #ifdef STANDALONE
@@ -131,5 +136,5 @@ uint8_t get_descriptor(uint8_t port) {
     } else {
         return NCM_STALL;
     }
-    return RESPONSE_LENGTH(len);
+    return ncm_reply_length(len);
 }

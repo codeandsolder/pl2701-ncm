@@ -51,8 +51,9 @@ uint8_t ncm_link(void) {
     return alt[0] & alt[1];
 }
 
-static uint8_t reply(uint8_t len) {
-    return setup[7] == 0 && setup[6] < len ? setup[6] : len;
+uint8_t ncm_reply_length(uint8_t available) {
+    uint8_t requested = setup[6];
+    return setup[7] == 0 && requested < available ? requested : available;
 }
 
 uint8_t ncm_control(uint8_t port, uint8_t out_len) {
@@ -89,15 +90,15 @@ uint8_t ncm_control(uint8_t port, uint8_t out_len) {
             for (i = 0; i < sizeof params; i++) {
                 payload[i] = params[i];
             }
-            return reply(sizeof params);
+            return ncm_reply_length(sizeof params);
         case 0x83: /* GET_NTB_FORMAT */
             payload[0] = payload[1] = 0;
-            return reply(2);
+            return ncm_reply_length(2);
         case 0x85: /* GET_NTB_INPUT_SIZE */
             for (i = 0; i < 4; i++) {
                 payload[i] = params[i + 4];
             }
-            return reply(4);
+            return ncm_reply_length(4);
         }
     }
     if (setup[0] == 0x21 && !setup[7]) {

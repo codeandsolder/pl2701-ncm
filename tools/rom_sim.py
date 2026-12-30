@@ -104,19 +104,28 @@ class RomSim(Sim):
             self.write("iram", 0x49, [0])
             self.write("xram", 0x17e0, SEED)
 
-    def loop(self):
-        self.run(0xb7f8, 0xb7fe)
+    def loop(self, reset_at_send=None):
+        if reset_at_send is None:
+            self.run(0xb7f8, 0xb7fe)
+        else:
+            self.log.append("run 0xb7f8 0x7efd")
+            self.check("iram", 3, [reset_at_send, 0, 0, 0x17, 0])
+            self.arm_interrupt(reset_at_send, 1)
+            self.run(0x7efd, 0xb7fe)
         self.check("iram", 0x1f, [0, 0, 0])
         self.check("sfr", 0xa0, [0])
 
-    def interrupt(self, port, event):
+    def arm_interrupt(self, port, event):
         base = 0xfc00 + (port << 9)
         self.write("xram", base+0x12f, [0])
         self.write("xram", base+0xa, [event])
         self.log.append(f"set bit IE{port} 1")
+
+    def interrupt(self, port, event):
+        self.arm_interrupt(port, event)
         self.run(0xdf00, 0xdf08)
 
-    def submit(self, requests, out=False):
+    def submit(self, requests, out=False, reset_at_send=None):
         flags = bytearray([0, 0, 0x80, 0x80])
         for port, packet in requests.items():
             base = 0xfc00 + (port << 9)
@@ -138,7 +147,7 @@ class RomSim(Sim):
                 self.check("xram", base+0x82, [0x14 if self.high_speed else 0x16])
         if not self.boot:
             self.write("iram", 0x20, flags)
-        self.loop()
+        self.loop(reset_at_send)
 
     def check_replies(self, replies):
         for port, response in replies.items():
@@ -151,6 +160,22 @@ class RomSim(Sim):
         if data is not None:
             self.submit({port: data}, out=True)
         self.check_replies({port: response})
+
+    def reset_config(self, image):
+        """A SuperSpeed reset can clear the ROM speed flag before sending."""
+        cfg = self.names["ncm_config"]
+        full = bytes.fromhex("80 06 00 02 00 00 70 00")
+        for port in (0, 1):
+            self.submit({port: full}, reset_at_send=port)
+            self.loop()
+            self.check("xram", 0x17ea, [0])
+            self.transfer(1-port, full.hex(), image[cfg:cfg+112])
+            self.transfer(port, full.hex(), image[cfg:cfg+112])
+            self.transfer(port, "81 0a 00 00 01 00 01 00", bytes([0]))
+            self.submit({port: bytes.fromhex("00 09 01 00 00 00 00 00")})
+            self.transfer(port, "01 0b 01 00 01 00 00 00")
+            self.loop()
+            self.check("xram", 0x17ea, [1])
 
     def aborted_config(self):
         """One HS host stops after the first packet. The peer must get its reply."""
@@ -274,6 +299,8 @@ if __name__ == "__main__":
                              ("standalone", original[:0xe000] + standalone_patch(Path("standalone"), SEED))):
             test = RomSim(mode)
             test.exercise_rom(merged)
+            if test.boot:
+                test.reset_config(merged)
             if test.standalone:
                 test.aborted_config()
             path.write_text(intel_hex(merged))

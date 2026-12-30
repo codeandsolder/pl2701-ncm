@@ -159,6 +159,9 @@ class Controller:
         before.extend(write("xram", (0x168, 0x267)[p], data))
         before.extend(write("xram", 0xfc01 + p*0x200, [self.x[0xfc01 + p*0x200]]))
         outputs = read("iram", 3, 5) + read("xram", 0x1700, 112)
+        config = (self.x[0xfc01 + p*0x200] == 0x82 and setup[:4] == b"\x80\x06\0\x02")
+        if config:
+            outputs.extend(read("xram", 0xf000 + p*0x200, 112))
         if self.split(p, setup):
             before.extend(write("xram", 0xfc37 + p*0x200, [0x20]))
             outputs.extend(read("xram", 0xf000 + p*0x200, 64))
@@ -171,6 +174,10 @@ class Controller:
         require(at == 0x7efd and regs[:2] == bytes([p, 0]) and regs[3:] == b"\x17\0",
                 "unexpected ROM send arguments")
         n = regs[2]
+        if config:
+            require(n == 0, "SS configuration should already be in the FIFO")
+            length = min(112, int.from_bytes(setup[6:8], "little"))
+            return length, reply[-112:][:length]
         if self.split(p, setup):
             require(n == min(94, int.from_bytes(setup[6:8], "little"))-64, "invalid config tail")
             return n + 64, reply[-64:] + reply[5:5+n]

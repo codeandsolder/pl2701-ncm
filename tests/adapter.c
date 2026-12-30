@@ -14,9 +14,19 @@ static void test_setup(void) {
     setup[0] = 0x80;
     setup[1] = 6;
     setup[3] = 2;
+    for (uint8_t port = 0; port < 2; ++port) {
+        uint8_t *fifo = XADDR(port ? 0xf200 : 0xf000);
+        for (unsigned length = 0; length <= 256; ++length) {
+            size_t n = length < NCM_CONFIG_LEN ? length : NCM_CONFIG_LEN;
+            setup[6] = (uint8_t)length;
+            setup[7] = (uint8_t)(length >> 8);
+            memset(fifo, 0x55, NCM_CONFIG_LEN + 1);
+            assert(handle_setup(port) == 0);
+            assert(!memcmp(fifo, ncm_config, n) && fifo[n] == 0x55);
+        }
+    }
     setup[6] = 255;
-    assert(handle_setup(0) == NCM_CONFIG_LEN);
-    assert(memcmp(payload, ncm_config, NCM_CONFIG_LEN) == 0);
+    setup[7] = 0;
     setup[2] = 1;
     assert(handle_setup(0) == NCM_STALL);
     setup[2] = NCM_MAC_INDEX;
