@@ -30,7 +30,7 @@ def assign(sizes):
         out[key] = start
     # First try class-only segments. Unused overlay bytes are also available.
     free.extend([[start+sizes[k], end] for k, (start, end) in FIXED.items()])
-    areas = sorted(set(MODULES.values()) - {"LOADER"} | {"DESCRIPTORS"},
+    areas = sorted(set(MODULES.values()) - {"LOADER"} | {"DESCRIPTORS", "SPEED"},
                    key=lambda k: (-sizes[k], k))
     def fit(keys):
         if not keys:
@@ -66,7 +66,9 @@ def main():
     objects = ["abi.rel"]
     for file, area in modules.items():
         objects.append(area + ".rel")
-        const = "REGIONS" if area == "LOADER" else "DESCRIPTORS"
+        # A separate 16-byte notification table can fill a small gap in
+        # the lab image, particularly with SDCC 4.2's larger functions.
+        const = {"LOADER": "REGIONS", "NOTIFY": "SPEED"}.get(area, "DESCRIPTORS")
         sp.run([*opts, "-DPL2701", "--codeseg", area, "--constseg", const,
                 "-c", str(ROOT / "firmware" / (file+".c")), "-o", objects[-1]], check=True)
     sizes = Counter()
@@ -74,7 +76,7 @@ def main():
         for name, size in re.findall(r"^A (\w+) size (\w+)", Path(obj).read_text(), re.M):
             if int(size, 16):
                 sizes[name] += int(size, 16)
-    areas = ["GATES", *modules.values(), "DESCRIPTORS"]
+    areas = ["GATES", *modules.values(), "DESCRIPTORS", "SPEED"]
     if lab:
         areas.extend(["LOADSTUB", "REGIONS"])
     require(set(sizes) == {*areas, "REG_BANK_0", "XSEG"}, f"unsafe storage, inspect {sizes}")

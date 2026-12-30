@@ -36,7 +36,8 @@ void poll_link(void) {
     }
     now = ncm_link();
 #endif
-    if (up != now) {
+    if (up != now || (now && ncm_activated)) {
+        ncm_activated = 0;
         /* Leave no partial transfer for the next peer. Repartition before
          * announcing carrier. FD30 commands self-clear on this silicon. */
         if (now) {

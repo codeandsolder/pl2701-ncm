@@ -93,6 +93,26 @@ static void test_carrier(void) {
     assert(xram[0xfd51] == 8);
     assert(xram[0x1002] == 1 && xram[0x1402] == 1 && !pending[0] && !pending[1]);
     for (uint8_t side = 0; side < 2; side++) {
+        /* The ROM can process more than one request between link polls.
+         * Reopening the interface must flush queued data and notify again. */
+        for (uint8_t reset = 0; reset < 2; ++reset) {
+            uint8_t before = xram[0x17e8 + side];
+            xram[0xfd30] = 0;
+            if (reset) {
+                bus_event(side ? 9 : 2);
+            } else {
+                setup[2] = 0;
+                assert(!handle_setup(side));
+            }
+            assert(!ncm_link());
+            setup[2] = 1;
+            assert(!handle_setup(side) && ncm_link());
+            poll_link();
+            assert(xram[0xfd30] == 10 && xram[0xfd51] == 16);
+            poll_link();
+            poll_link();
+            assert(xram[0x17e8 + side] == before + 2 && xram[0xfd51] == 8);
+        }
         uint8_t *status = XADDR(side ? 0xfe01 : 0xfc01);
         *status = 0x80;
         poll_link();

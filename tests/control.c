@@ -22,12 +22,39 @@ static void request(uint8_t type, uint8_t code, uint8_t val, uint8_t iface, uint
 }
 
 static int check(void) {
-    uint8_t offset = 0, interfaces = 0, endpoints = 0, i;
+    uint8_t offset = 0, interfaces = 0, endpoints = 0, functions = 0, i;
     const CODE uint8_t *d;
-    CHECK(ncm_config[2] == NCM_CONFIG_LEN && ncm_config[4] == 2);
+    CHECK(ncm_config[0] == 9 && ncm_config[1] == 2 && ncm_config[2] == NCM_CONFIG_LEN &&
+          !ncm_config[3] && ncm_config[4] == 2 && ncm_config[5] == 1);
     while (offset < NCM_CONFIG_LEN) {
         d = &ncm_config[offset];
         CHECK(d[0] >= 2 && d[0] <= NCM_CONFIG_LEN - offset);
+        /* Verify grouping, interface settings and class descriptors, as
+         * checked by composite and class drivers before opening the pipes. */
+        if (offset == 9) {
+            CHECK(d[0] == 8 && d[1] == 11 && !d[2] && d[3] == 2 && d[4] == 2 && d[5] == 13 &&
+                  !d[6]);
+        }
+        if (d[1] == 0x24) {
+            CHECK(interfaces == 1 && d[0] >= 3);
+            switch (functions++) {
+            case 0:
+                CHECK(d[0] == 5 && !d[2] && d[3] == 0x20 && d[4] == 1);
+                break;
+            case 1:
+                CHECK(d[0] == 5 && d[2] == 6 && !d[3] && d[4] == 1);
+                break;
+            case 2:
+                CHECK(d[0] == 13 && d[2] == 15 && d[3] == NCM_MAC_INDEX);
+                CHECK(d[8] == (NCM_SEGMENT & 255) && d[9] == (NCM_SEGMENT >> 8));
+                break;
+            case 3:
+                CHECK(d[0] == 6 && d[2] == 0x1a && !d[3] && d[4] == 1 && !d[5]);
+                break;
+            default:
+                CHECK(0);
+            }
+        }
         if (d[1] == 4) {
             CHECK(d[0] == 9 && interfaces < 3);
             if (!interfaces) {
@@ -39,14 +66,17 @@ static int check(void) {
             interfaces++;
         }
         if (d[1] == 5) {
-            CHECK(d[0] == 7 && d[7] == 6 && d[8] == 0x30 && !d[9]);
+            CHECK(NCM_CONFIG_LEN - offset >= 13);
+            CHECK(d[0] == 7 && d[7] == 6 && d[8] == 0x30 && !d[9] && !d[10]);
+            CHECK(d[11] == (endpoints ? 0 : 16) && !d[12]);
+            CHECK(interfaces == (endpoints ? 3 : 1));
             CHECK(d[2] == (endpoints == 0 ? 0x81 : endpoints == 1 ? 8 : 0x89));
             CHECK(endpoints ? (d[3] == 2 && !d[4] && d[5] == 4) : (d[3] == 3 && d[4] == 16));
             endpoints++;
         }
         offset += d[0];
     }
-    CHECK(offset == NCM_CONFIG_LEN && interfaces == 3 && endpoints == 3);
+    CHECK(offset == NCM_CONFIG_LEN && interfaces == 3 && endpoints == 3 && functions == 4);
     request(0xa1, 0x80, 0, 0, 28);
     CHECK(ncm_control(0, 0) == 28 && payload[0] == 28 && payload[2] == 1);
     CHECK(payload[4] == (NCM_NTB_BYTES & 255) && payload[5] == (NCM_NTB_BYTES >> 8) &&

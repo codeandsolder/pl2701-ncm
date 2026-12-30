@@ -39,6 +39,7 @@ XDATA uint8_t setup[8];
 #endif
 XDATA uint8_t payload[NCM_CONFIG_LEN];
 static XDATA uint8_t alt[2];
+XDATA uint8_t ncm_activated;
 
 /* Call on disconnect, reset or configuration change, including at startup. */
 void ncm_reset(uint8_t port) {
@@ -75,6 +76,8 @@ uint8_t ncm_control(uint8_t port, uint8_t out_len) {
         if (setup[0] == 0x01 && setup[1] == 11 && !setup[6] && setup[2] <= setup[4]) {
             if (setup[4]) {
                 alt[port] = setup[2];
+                /* An entire close/open sequence can occur between polls. */
+                ncm_activated = setup[2];
             }
             return 0;
         }

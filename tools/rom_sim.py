@@ -125,7 +125,7 @@ class RomSim(Sim):
         self.arm_interrupt(port, event)
         self.run(0xdf00, 0xdf08)
 
-    def submit(self, requests, out=False, reset_at_send=None):
+    def queue(self, requests, out=False):
         flags = bytearray([0, 0, 0x80, 0x80])
         for port, packet in requests.items():
             base = 0xfc00 + (port << 9)
@@ -147,6 +147,9 @@ class RomSim(Sim):
                 self.check("xram", base+0x82, [0x14 if self.high_speed else 0x16])
         if not self.boot:
             self.write("iram", 0x20, flags)
+
+    def submit(self, requests, out=False, reset_at_send=None):
+        self.queue(requests, out)
         self.loop(reset_at_send)
 
     def check_replies(self, replies):
@@ -160,6 +163,29 @@ class RomSim(Sim):
         if data is not None:
             self.submit({port: data}, out=True)
         self.check_replies({port: response})
+
+    def reopen(self):
+        """Reactivate the data interface while ROM 42F0 is still dispatching."""
+        for port in (0, 1):
+            base = 0xfc00 + (port << 9)
+            self.loop()
+            self.write("xram", 0xfd30, [0])
+            self.queue({port: bytes.fromhex("01 0b 00 00 01 00 00 00")})
+            self.log.append("run 0xb7f8 0x4544")
+            self.check_replies({port: b""})
+            self.write("xram", base+0x34, [0])
+            self.write("xram", base+0x37, [0x80])
+            self.write("xram", 0xf000 + (port << 9), bytes.fromhex("01 0b 01 00 01 00 00 00"))
+            self.arm_interrupt(port, 9)
+            self.run(0x4544, 0xb7fe)
+            self.check_replies({port: b""})
+            self.check("xram", 0xfd30, [0])
+            self.loop()
+            self.check("xram", 0xfd30, [10, 0])
+            self.check("xram", 0xfd51, [16])
+            self.loop()
+            self.check("xram", 0xfd51, [8])
+            self.check("xram", 0x17ea, [1])
 
     def reset_config(self, image):
         """A SuperSpeed reset can clear the ROM speed flag before sending."""
@@ -300,6 +326,7 @@ if __name__ == "__main__":
             test = RomSim(mode)
             test.exercise_rom(merged)
             if test.boot:
+                test.reopen()
                 test.reset_config(merged)
             if test.standalone:
                 test.aborted_config()

@@ -138,6 +138,16 @@ class Sim:
             for src in (0x1000, 0x1400):
                 self.check("xram", src, bytes.fromhex(pkt))
             self.check("xram", 0x17e8, [i+1, i+1, 1])
+        for p in (0, 1):
+            self.write("xram", 0xfd30, [0])
+            self.setup(p, "01 0b 00 00 01 00 00 00", 0)
+            self.setup(p, "01 0b 01 00 01 00 00 00", 0)
+            for i, size in enumerate((16, 8, 8)):
+                self.run(self.names["poll_entry"], 0x42f0)
+                self.check("xram", 0xfd30, [10])
+                self.check("xram", 0xfd51, [size])
+                count = 3 + 2*p + min(i, 1)
+                self.check("xram", 0x17e8, [count, count, 1])
         self.write("iram", 7, [9])
         dest = self.names["event_entry"]
         self.write("rom", 0x500, [0x12, dest >> 8, dest & 255])
