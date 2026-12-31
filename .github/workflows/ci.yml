@@ -1,15 +1,36 @@
 name: Firmware
-on:
-  pull_request:
-  push:
+on: [push, pull_request]
 permissions:
   contents: read
 
 jobs:
-  strict-c:
-    uses: codeandsolder/ci-workflows/.github/workflows/strict-c.yml@5bf3b22f3224742bf24d12578e15892fc137ae6f
-    with:
-      native-command: make test wire
-      native-packages: libusb-1.0-0-dev
-      sdcc-command: make size sim adapter-sim standalone-sim large-sim jumbo-sim loader-test
-      sdcc-packages: sdcc-ucsim
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format clang libclang-rt-dev libusb-1.0-0-dev sdcc sdcc-ucsim
+      - name: Check C formatting
+        run: git ls-files -z '*.c' '*.h' | xargs -0 clang-format --dry-run --Werror
+      - name: Native tests and transport tester
+        env:
+          WARNINGS: >-
+            -std=c17 -O1 -g -Wall -Wextra -Wpedantic -Werror -Wconversion
+            -Wsign-conversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes
+            -Wformat=2 -Wundef -Wvla -Wcast-align -Wwrite-strings -Wcast-qual
+            -Wdouble-promotion -Wnull-dereference
+        run: |
+          make -B test wire CC=gcc CFLAGS="$WARNINGS -fanalyzer"
+          san="-fsanitize=address,undefined -fno-sanitize-recover=all"
+          make -B test wire CC=clang CFLAGS="$WARNINGS $san -fno-omit-frame-pointer" LDFLAGS="$san"
+      - name: Build and simulate the 8051 firmware
+        run: |
+          make size sim adapter-sim standalone-sim large-sim jumbo-sim
+          make latency-sim mtu3750-sim mtu7500-sim
+      - name: Test loader and benchmarks
+        run: make loader-test bench-test

@@ -1,5 +1,6 @@
 """Access only the paired idle JUC500 on the development bench."""
 from contextlib import contextmanager, ExitStack
+from errno import EADDRINUSE
 from pathlib import Path
 import hashlib
 import json
@@ -21,17 +22,19 @@ def exclusive():
         try:
             lock.bind("\0pl2701-ncm." + SERIAL_HASH)
         except OSError as exc:
-            raise RuntimeError("another cable operation may be in progress") from exc
-        # SIGTERM would otherwise skip Python's context managers and leave
-        # private namespaces, driver tuning or disabled USB ports behind.
+            if exc.errno == EADDRINUSE:
+                raise RuntimeError("another cable operation holds the test lock") from exc
+            raise RuntimeError(f"cannot acquire the cable test lock. {exc}") from exc
+        # A termination or terminal hangup must unwind the namespaces,
+        # temporary driver settings and any disabled USB ports.
         def terminate(signum, frame):
             raise SystemExit(128+signum)
 
-        old = signal.signal(signal.SIGTERM, terminate)
-        try:
+        with ExitStack() as cleanup:
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                old = signal.signal(sig, terminate)
+                cleanup.callback(signal.signal, sig, old)
             yield
-        finally:
-            signal.signal(signal.SIGTERM, old)
 
 
 def read(base, name):
@@ -50,11 +53,40 @@ def command(*args, timeout=10, check=True):
 def device(path):
     require(path in PATHS, "unexpected physical port")
     dev = USB / path
+    require(dev.exists(), f"{path} missing from USB. Check both plugs with tools/fixture.py")
     identity = tuple(read(dev, key) for key in ("idVendor", "idProduct", "speed"))
     serial_hash = hashlib.sha256(read(dev, "serial").encode()).hexdigest()
     require(identity == ("0711", "7500", "5000") and serial_hash == SERIAL_HASH,
             f"{path} identity or speed changed")
     return dev
+
+
+def interface(control):
+    interfaces = list((control / "net").glob("*"))
+    require(len(interfaces) == 1, f"{control.name} expected one network interface here, found {len(interfaces)}")
+    return interfaces[0]
+
+
+def cached_pair():
+    """Inspect Linux's cached identities and bindings without sending a USB request."""
+    drivers = []
+    for path in PATHS:
+        if not (USB / path).exists():
+            print(path, "missing from USB")
+            continue
+        try:
+            device(path)
+            control = USB / f"{path}:1.0"
+            driver = control / "driver"
+            if not driver.exists():
+                print(path, "5000M, no network driver bound")
+                continue
+            name = driver.resolve(strict=True).name
+            print(path, "5000M", name, interface(control).name)
+            drivers.append(name)
+        except (OSError, RuntimeError) as exc:
+            print(path, str(exc))
+    return drivers in (["rndis_host"] * 2, ["cdc_ncm"] * 2)
 
 
 def netdev(path, expected=None):
@@ -63,7 +95,7 @@ def netdev(path, expected=None):
     driver = (base / "driver").resolve().name
     require(driver in ("rndis_host", "cdc_ncm") and (expected is None or expected == driver),
             f"{path} unexpected driver {driver}")
-    iface, = (base / "net").iterdir()
+    iface = interface(base)
     data, = json.loads(command("ip", "-j", "addr", "show", "dev", iface.name))
     require("master" not in data and all(a["scope"] == "link" and a["family"] == "inet6"
                                         for a in data.get("addr_info", [])),
@@ -95,7 +127,7 @@ def isolated(driver, mtu=1500, addressing=True):
     ports = [netdev(path, driver) for path in PATHS]
     names = [f"pl27-{os.getpid()}-{i}" for i in range(2)]
     with ExitStack() as stack:
-        for i, (name, (iface, _, up, old_mtu)) in enumerate(zip(names, ports), 1):
+        for i, (name, (iface, _, up, old_mtu)) in enumerate(zip(names, ports, strict=True), 1):
             command("ip", "netns", "add", name)
             stack.callback(command, "ip", "netns", "del", name)
             command("ip", "link", "set", iface, "netns", name)
@@ -107,9 +139,13 @@ def isolated(driver, mtu=1500, addressing=True):
                 command("ip", "-n", name, "addr", "add", f"fd27:1::{i}/64", "dev", iface, "nodad")
         for _ in range(60):
             if all("LOWER_UP" in command("ip", "-n", n, "-o", "link", "show", "dev", p[0])
-                   for n, p in zip(names, ports)):
+                   for n, p in zip(names, ports, strict=True)):
                 break
             time.sleep(.1)
         else:
             raise RuntimeError("no carrier on both ends")
         yield names, [p[0] for p in ports]
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if cached_pair() else 1)

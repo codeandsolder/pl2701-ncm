@@ -1,22 +1,24 @@
 """Inject interruptions in the host-side loader without USB or captured ROM."""
 from contextlib import redirect_stdout, redirect_stderr
+from errno import EPIPE
 import hashlib
 import io
-import json
+import os
 from pathlib import Path
 import signal
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from fixture import exclusive
+from fixture import cached_pair, exclusive
 from bench import full_blocks
 from image import build_image, intel_hex, read_hex, startup_image, symbols
-from lab import BUILD, OVERLAY, Port
+from lab import BUILD, OVERLAY, Port, pair
 from standalone import board_seed, read_board, standalone_patch
 import live
 import ports
-from report import trials
 
 
 class Cable(Port):
@@ -83,6 +85,48 @@ class Loader(unittest.TestCase):
         live.install(self.ports, self.original, self.image, BUILD)
         self.assertEqual(self.port.code, self.image)
 
+    def test_control_spacing(self):
+        # Use the real pair constructor, with two handles on one clock.
+        class FakeTimeout(Exception):
+            pass
+
+        calls = []
+
+        def transfer(kind, request, value, index, size, timeout):
+            calls.append((now[0], (kind, request, value, index, size, timeout)))
+            now[0] += .0002
+            if index == 0xe000:
+                raise FakeTimeout
+            return bytes(size)
+
+        def sleep(delay):
+            now[0] += delay
+
+        core = SimpleNamespace(USBTimeoutError=FakeTimeout,
+                               find=lambda **kw: SimpleNamespace(ctrl_transfer=transfer))
+        now = [0.]
+        with (
+            patch.dict(sys.modules, {"usb": SimpleNamespace(core=core), "usb.core": core}),
+            patch("lab.device"), patch("lab.read", return_value="1"),
+            patch.object(Port, "read", side_effect=[bytes.fromhex(v) for v in
+                         ("02f390", "c0e0c0d0c082c083", "53a87fc0f0c000c0")]*2),
+            patch("lab.time.monotonic", side_effect=lambda: now[0]),
+            patch("lab.time.sleep", side_effect=sleep),
+        ):
+            left, right = pair()
+            left.get(0xe100, 8)
+            right.get(0xe200, 8)
+            with self.assertRaises(TimeoutError):
+                left.get(0xe000, 8)
+            right.get(0x1600, 9)
+            left.get(0xe300, 8)
+            right.page(127)
+            left.descriptor(0x0200, 0, 112)
+            right.descriptor(0x0304, 0x0409, 255)
+        self.assertEqual([round(s*1e6) for s, _ in calls], [0, 1200, 2400, 3600, 4300, 5500, 6200, 6900])
+        self.assertEqual(calls[-2][1], (0x80, 6, 0x0200, 0, 112, 1000))
+        self.assertEqual(calls[-1][1], (0x80, 6, 0x0304, 0x0409, 255, 1000))
+
     def test_interrupted_install_restore(self):
         self.install()
         self.port.ram[0xfd31] = 0
@@ -123,14 +167,102 @@ class Loader(unittest.TestCase):
             self.port.put(0x17f0, 0x50)
         self.assertEqual(self.port.writes, 2)
 
+    def test_stalled_scratch_write(self):
+        stall = OSError(EPIPE, "stalled control transfer")
+        address = 0x1714
+        for landed in (False, True):
+            with self.subTest(landed=landed):
+                reply = bytes([37 if landed else 0]) + bytes(7)
+                with patch.object(self.port, "get", side_effect=[stall, reply, b"\x25"]) as get:
+                    self.port.put(address, 37)
+                self.assertEqual(get.call_args_list, [call(address, 1, 37), call(address, 9)] +
+                                 ([] if landed else [call(address, 1, 37)]))
+        with patch.object(self.port, "get", side_effect=stall) as get:
+            with self.assertRaises(OSError):
+                self.port.put(0x17f0, 0x51)
+            get.assert_called_once_with(0x17f0, 1, 0x51)
+
+    def test_repair_staged_byte(self):
+        address = 0x1600
+        data = bytes([0x90, 0xf5, 0x82])
+        stale = bytes([0x90, 0x82, 0x82])
+        with patch.object(self.port, "xdata", side_effect=[stale, stale]):
+            self.port.stage(address, data)
+        self.assertEqual(self.port.writes, len(data) + 1)
+        self.assertEqual(self.port.ram[address:address+len(data)], data)
+
+    def test_scratch_reuse_checks_all_bytes(self):
+        data = bytes(range(187))
+        stale = bytes([255]) + data[1:]
+        # A stale first read could cause the loader to skip a necessary
+        # write. Check the entire region before triggering the copy.
+        self.port.ram[0x1600:0x1600+len(data)] = stale
+        with patch.object(self.port, "xdata", side_effect=[data, stale, stale]):
+            self.port.stage(0x1600, data, reuse=True)
+        self.assertEqual(self.port.writes, 1)
+        self.assertEqual(self.port.ram[0x1600:0x1600+len(data)], data)
+        self.port.ram[0x1600] = 255
+        with patch.object(self.port, "xdata", side_effect=[data, stale, data]):
+            with self.assertRaisesRegex(RuntimeError, "XDATA 1600"):
+                self.port.stage(0x1600, data, reuse=True)
+        self.assertFalse(self.port.steps)
+
     def test_snapshot(self):
         digest = hashlib.sha256(self.original[0xe000:]).hexdigest()
         with tempfile.TemporaryDirectory() as work, patch.object(live, "PATCH_SHA256", digest):
             out = Path(work) / "patch"
-            live.snapshot(self.ports, out)
+            peer = Cable(self.original)
+            with (
+                patch.object(self.port, "read", wraps=self.port.read) as first,
+                patch.object(peer, "read", wraps=peer.read) as second,
+            ):
+                live.snapshot([self.port, peer], out)
+                for reader in (first, second):
+                    self.assertEqual(sum(c.args[:2] == (0xe000, 8192) for c in reader.call_args_list), 1)
             self.assertEqual(out.read_bytes(), self.original[0xe000:])
-            with self.assertRaises(FileExistsError):
+            with patch.object(self.port, "read", side_effect=AssertionError), self.assertRaises(FileExistsError):
                 live.snapshot(self.ports, out)
+            peer.code[0xe168] ^= 1
+            with redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "e168"):
+                live.snapshot([self.port, peer], Path(work) / "bad")
+            self.assertFalse((Path(work) / "bad").exists())
+
+    def test_inconsistent_code_reports_first_bad_address(self):
+        expected = bytes(32)
+        changed = bytearray(expected)
+        changed[13:15] = b"xy"
+        out = io.StringIO()
+        with redirect_stderr(out), patch.object(self.port, "read", side_effect=[changed, expected, expected]) as read:
+            self.port.verify(0xee80, expected)
+        self.assertIn("ee8d (2 of 32 bytes)", out.getvalue())
+        self.assertEqual(read.call_count, 3)
+        with redirect_stderr(io.StringIO()), patch.object(self.port, "read", side_effect=[changed, expected, changed]):
+            with self.assertRaisesRegex(RuntimeError, "ee8d"):
+                self.port.verify(0xee80, expected)
+        self.assertEqual(self.port.writes, 0)
+
+    def test_cycle_uses_verified_pages_before_and_after(self):
+        pair = [Cable(self.image), Cable(self.image)]
+        for port in pair:
+            port.usb = object()
+        util = SimpleNamespace(dispose_resources=lambda usb: None)
+        with (
+            patch.object(sys, "argv", ["live.py", "test.bin", "cycle"]),
+            patch.dict(sys.modules, {"usb": SimpleNamespace(util=util), "usb.util": util}),
+            patch.object(live, "reference", return_value=self.original),
+            patch.object(live, "preflight"), patch.object(live, "pair", return_value=pair),
+            patch.object(live, "check_binding"), patch.object(live, "reenumerate") as cycle,
+        ):
+            live.main()
+            cycle.assert_called_once_with(live.PATHS)
+            for port in pair:
+                self.assertEqual(port.pages, 256)
+                self.assertEqual(port.writes, 0)
+            pair[0].code[0xe067] ^= 1
+            with redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError):
+                live.main()
+            cycle.assert_called_once_with(live.PATHS)
+            self.assertEqual(pair[0].pages, 256)
 
     def test_paged_readback(self):
         self.enterContext(redirect_stderr(io.StringIO()))
@@ -155,12 +287,13 @@ class Loader(unittest.TestCase):
 
     def test_driver_binding(self):
         with tempfile.TemporaryDirectory() as work:
-            usb = Path(work)
+            usb = Path(work) / "devices"
             dev = usb / self.port.path
-            dev.mkdir()
+            dev.mkdir(parents=True)
             control = usb / (self.port.path + ":1.0")
             (control / "net/usb0").mkdir(parents=True)
-            (usb / (self.port.path + ":1.1")).mkdir()
+            data = usb / (self.port.path + ":1.1")
+            data.mkdir()
             start = symbols(BUILD / "active.map")["ncm_config"]
             cfg = self.image[start:start+112]
             descriptor = dev / "descriptors"
@@ -168,8 +301,21 @@ class Loader(unittest.TestCase):
             with patch.object(live, "USB", usb), patch.object(live, "device", return_value=dev):
                 with self.assertRaisesRegex(RuntimeError, "cdc_ncm"):
                     live.check_binding(self.ports, self.image, BUILD)
-                (control / "driver").symlink_to(usb / "cdc_ncm")
+                bind = usb.parent / "drivers/cdc_ncm/bind"
+                bind.parent.mkdir(parents=True)
+                bind.touch()
+                (data / "driver").symlink_to(usb / "other")
+                with self.assertRaisesRegex(RuntimeError, "cdc_ncm"):
+                    live.check_binding(self.ports, self.image, BUILD)
+                self.assertEqual(bind.read_text(), "")
+                (data / "driver").unlink()
+                with self.assertRaisesRegex(RuntimeError, "cdc_ncm"):
+                    live.check_binding(self.ports, self.image, BUILD)
+                self.assertEqual(bind.read_text(), control.name)
+                bind.write_text("")
+                (control / "driver").symlink_to(bind.parent)
                 live.check_binding(self.ports, self.image, BUILD)
+                (control / "driver").unlink()
                 descriptor.write_bytes(bytes(18) + cfg[:-1])
                 with self.assertRaisesRegex(RuntimeError, "stale"):
                     live.check_binding(self.ports, self.image, BUILD)
@@ -177,6 +323,7 @@ class Loader(unittest.TestCase):
                 (usb / (self.port.path + ":1.2")).mkdir()
                 with self.assertRaisesRegex(RuntimeError, "interfaces"):
                     live.check_binding(self.ports, self.image, BUILD)
+                self.assertEqual(bind.read_text(), "")
 
     def test_parameter_switch(self):
         self.install()
@@ -194,7 +341,11 @@ class Loader(unittest.TestCase):
             cable.ram[:] = ram
             live.recover([cable], self.original, second)
             self.assertEqual(cable.code, self.original)
+        # Two NTB size bytes and the frame cap change. All remaining
+        # scratch bytes still hold the previous parameter region.
+        before = self.port.writes
         live.switch(self.ports, self.original, second, self.image, BUILD, BUILD)
+        self.assertEqual(self.port.writes-before, 3+3)  # data, index, trigger and clear
         self.assertEqual(self.port.code, self.image)
         for offset in (0xe067, addr-1, addr+6, addr+16, addr+27, addr+28, 0xfffc):
             with self.subTest(offset=offset):
@@ -290,23 +441,70 @@ class Loader(unittest.TestCase):
                 build_image(self.original, path)
             self.assertEqual(self.port.writes, 0)
 
+    def test_cached_pair(self):
+        serial = "test-fixture"
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch("fixture.USB", Path(work)),
+            patch("fixture.SERIAL_HASH", hashlib.sha256(serial.encode()).hexdigest()),
+            patch("fixture.command", side_effect=AssertionError),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            usb = Path(work)
+            self.assertFalse(cached_pair())
+            self.assertEqual(output.getvalue().count("missing from USB"), 2)
+            (usb / "cdc_ncm").mkdir()
+            (usb / "rndis_host").mkdir()
+            for path in ports.PATHS:
+                dev = usb / path
+                dev.mkdir()
+                for key, value in dict(idVendor="0711", idProduct="7500", speed="5000", serial=serial).items():
+                    (dev / key).write_text(value)
+                ctrl = usb / f"{path}:1.0"
+                (ctrl / "net" / "test0").mkdir(parents=True)
+                self.assertFalse(cached_pair())
+                driver = ctrl / "driver"
+                driver.symlink_to(usb / "cdc_ncm")
+            self.assertTrue(cached_pair())
+            self.assertIn("cdc_ncm test0", output.getvalue())
+            (ctrl / "net" / "test0").rename(ctrl / "hidden")
+            self.assertFalse(cached_pair())
+            self.assertIn("expected one network interface here, found 0", output.getvalue())
+            (ctrl / "hidden").rename(ctrl / "net" / "test0")
+            driver.unlink()
+            driver.symlink_to(usb / "rndis_host")
+            self.assertFalse(cached_pair())
+            (dev / "serial").write_text("wrong cable")
+            self.assertFalse(cached_pair())
+            self.assertIn("identity or speed changed", output.getvalue())
+            self.assertNotIn(serial, output.getvalue())
+
+    @patch("fixture.SERIAL_HASH", f"test-{os.getpid()}")
     def test_lock(self):
-        with exclusive(), self.assertRaises(RuntimeError), exclusive():
+        with exclusive(), self.assertRaisesRegex(RuntimeError, "another cable operation"), exclusive():
             self.fail("double lock")
 
+    def test_denied_lock(self):
+        with patch("fixture.socket.socket") as sock:
+            sock.return_value.__enter__.return_value.bind.side_effect = PermissionError("access denied")
+            with self.assertRaisesRegex(RuntimeError, "cannot acquire.*access denied"), exclusive():
+                self.fail("permission denied")
+
+    @patch("fixture.SERIAL_HASH", f"test-{os.getpid()}")
     def test_disconnect_cleanup(self):
-        previous = signal.getsignal(signal.SIGTERM)
         with tempfile.TemporaryDirectory() as work:
             pair = [Path(work) / name for name in ("ss", "hs")]
             for path in pair:
                 path.mkdir()
                 (path / "disable").write_text("0")
             with patch.object(ports, "roots", return_value=pair), patch.object(ports.time, "sleep"):
-                with self.assertRaises(SystemExit), exclusive(), ports.disconnected("test"):
-                    self.assertTrue(all((p/"disable").read_text() == "1" for p in pair))
-                    signal.raise_signal(signal.SIGTERM)
-                self.assertTrue(all((p/"disable").read_text() == "0" for p in pair))
-        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    previous = signal.getsignal(sig)
+                    with self.assertRaises(SystemExit), exclusive(), ports.disconnected("test"):
+                        self.assertTrue(all((p/"disable").read_text() == "1" for p in pair))
+                        signal.raise_signal(sig)
+                    self.assertTrue(all((p/"disable").read_text() == "0" for p in pair))
+                    self.assertEqual(signal.getsignal(sig), previous)
 
     def test_large_blocks(self):
         sizes = dict(tx_max="16385", rx_max="61440", dwNtbInMaxSize="61440",
@@ -329,45 +527,6 @@ class Loader(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "mismatched"), full_blocks(dirs):
                 self.fail("undersize peer")
             self.assertEqual((dirs[0] / "tx_max").read_text(), sizes["tx_max"])
-
-
-class Reporting(unittest.TestCase):
-    def test_duplex_window(self):
-        opts = dict(driver="veth", seconds=5, mtu=1500, streams=1, repeat=1,
-                    directions=["both"], udp_mbps=200, udp_length=1448)
-        rtt = dict(mean=0.1, p95=0.2, lost=0)
-
-        def counters(value):
-            c = dict(bytes=value, dropped=0, errors=0)
-            return dict(net=dict(rx=c, tx=c), driver={})
-
-        fwd = dict(seconds=5.0, bytes=125_000_000, packets=90000, lost_packets=7, sender=False)
-        rev = dict(seconds=5.0, bytes=100_000_000, packets=80000, lost_packets=10, sender=False)
-        data = [dict(kind="fixture", args=opts), dict(kind="idle", rtt=rtt),
-                dict(kind="test", direction="both", gbps=0.36, rtt=rtt, busy_cores=0.9,
-                     before=[counters(0)]*2, after=[counters(150_000_000)]*2, retrans=None,
-                     intervals=[{"sum": {"seconds": 1.0}}]*6,
-                     summary=dict(sum_received=fwd, sum_received_bidir_reverse=rev))]
-        with tempfile.TemporaryDirectory() as work:
-            path = Path(work) / "bench.jsonl"
-
-            def read_trial():
-                path.write_text("".join(json.dumps(obj)+"\n" for obj in data))
-                row, = trials(path)
-                return row
-
-            row = read_trial()
-            self.assertEqual((row["gbps"], row["fwd_gbps"], row["rev_gbps"]), (0.36, 0.2, 0.16))
-            self.assertEqual((row["udp_lost"], row["udp_loss_pct"]), (17, 0.01))
-            self.assertIsNone(row["retransmits"])
-            for value in (5.2, 4.8):
-                rev["seconds"] = value
-                with self.assertRaisesRegex(RuntimeError, "window"):
-                    read_trial()
-            rev["seconds"] = 5.0
-            data[-1]["intervals"].pop()
-            with self.assertRaisesRegex(RuntimeError, "interval"):
-                read_trial()
 
 
 if __name__ == "__main__":

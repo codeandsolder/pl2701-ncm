@@ -33,9 +33,14 @@ build/adapter: tests/adapter.c $(MODEL) firmware/*.h firmware/regions.def | buil
 build/adapter-standalone: tests/adapter.c $(MODEL) firmware/*.h firmware/regions.def | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTANDALONE -Ifirmware tests/adapter.c $(filter-out firmware/loader.c firmware/readback.c,$(MODEL)) $(LDFLAGS) -o $@
 
-.PHONY: vm-test vm-test-standalone vm-test-rom vm-test-hs
+.PHONY: vm-test vm-test-standalone vm-test-rom vm-test-hs vm-test-tuning
 vm-test: image
 	python3 -B tests/vm.py "$(SIM)"
+
+TUNING_ORDER ?= default
+TUNING_PROFILE ?= .
+vm-test-tuning: $(if $(filter .,$(TUNING_PROFILE)),image,build/$(TUNING_PROFILE)/active.ihx)
+	TEST_TUNING="$(TUNING_ORDER)" python3 -B tests/vm.py "$(SIM)" "$(TUNING_PROFILE)"
 
 vm-test-standalone: standalone
 	python3 -B tests/vm.py "$(SIM)" standalone
@@ -43,27 +48,33 @@ vm-test-standalone: standalone
 vm-test-hs: standalone
 	TEST_HS=1 python3 -B tests/vm.py "$(SIM)" standalone $(if $(V9B),"$(abspath $(V9B))")
 
-.PHONY: large-sim jumbo-sim vm-test-large vm-test-jumbo vm-test-queues vm-test-queues-jumbo
-large-sim: build/large/active.ihx
-	cd build/large && python3 -B ../../tools/sim.py "$(SIM)"
-
-jumbo-sim: build/jumbo/active.ihx
-	cd build/jumbo && python3 -B ../../tools/sim.py "$(SIM)"
+VARIANTS = large jumbo latency mtu3750 mtu7500
+MTU_QUEUE_TESTS = vm-test-queues-mtu3750 vm-test-queues-mtu7500
+.PHONY: $(addsuffix -sim,$(VARIANTS)) $(addprefix vm-test-,$(VARIANTS))
+.PHONY: vm-test-queues vm-test-queues-jumbo vm-test-queues-fit $(MTU_QUEUE_TESTS)
+$(addsuffix -sim,$(VARIANTS)): %-sim: build/%/active.ihx
+	cd build/$* && python3 -B ../../tools/sim.py "$(SIM)"
 
 PATCH_INPUTS = Makefile firmware/abi.asm firmware/regions.def firmware/*.c firmware/*.h tools/link.py tools/image.py
-build/large/active.ihx: PROFILE = -DNCM_NTB_BYTES=61440 -DNCM_FRAMES=40
-build/jumbo/active.ihx: PROFILE = -DNCM_NTB_BYTES=61440 -DNCM_FRAMES=7
+build/large/active.ihx: PROFILE = -DNCM_NTB_BYTES=61440
+build/jumbo/active.ihx: PROFILE = -DNCM_NTB_BYTES=61440 -DNCM_TARGET_MTU=8178
+build/latency/active.ihx: PROFILE = -DNCM_FRAMES=1
+build/mtu3750/active.ihx: PROFILE = -DNCM_TARGET_MTU=3750
+build/mtu7500/active.ihx: PROFILE = -DNCM_TARGET_MTU=7500
 build/twelve/active.ihx: PROFILE = -DNCM_FRAMES=12
 build/standalone/active.ihx: PROFILE = --standalone
-build/large/active.ihx build/jumbo/active.ihx build/twelve/active.ihx build/standalone/active.ihx: $(PATCH_INPUTS) | build
+$(addsuffix /active.ihx,$(addprefix build/,$(VARIANTS) twelve standalone)): $(PATCH_INPUTS) | build
 	mkdir -p $(@D)
 	cd $(@D) && python3 -B ../../tools/link.py "$(SDCC)" "$(AS51)" $(SDCCFLAGS) $(PROFILE)
 
-vm-test-large: large-sim
-	python3 -B tests/vm.py "$(SIM)" large
+vm-test-large vm-test-jumbo vm-test-mtu3750 vm-test-mtu7500: vm-test-%: %-sim
+	python3 -B tests/vm.py "$(SIM)" $*
 
-vm-test-jumbo: jumbo-sim
-	python3 -B tests/vm.py "$(SIM)" jumbo
+vm-test-latency: image latency-sim
+	TEST_TIMERS=1 python3 -B tests/vm.py "$(SIM)"
+	cp build/guest.log build/timers-10.log
+	TEST_TIMERS=1 python3 -B tests/vm.py "$(SIM)" latency
+	cp build/guest.log build/timers-1.log
 
 vm-test-queues: image build/twelve/active.ihx
 	TEST_QUEUES=1 python3 -B tests/vm.py "$(SIM)" twelve
@@ -78,6 +89,29 @@ vm-test-queues-jumbo: build/large/active.ihx build/jumbo/active.ihx
 	TEST_QUEUES=1 python3 -B tests/vm.py "$(SIM)" jumbo
 	cp build/guest.log build/queue-7.log
 	python3 -B tools/report.py --queues build/queue-40.log build/queue-7.log
+
+vm-test-queues-mtu3750: FIT = 4
+vm-test-queues-mtu7500: FIT = 2
+$(MTU_QUEUE_TESTS): vm-test-queues-mtu%: image build/mtu%/active.ihx
+	TEST_QUEUES=$* python3 -B tests/vm.py "$(SIM)"
+	cp build/guest.log build/queue-$*-10.log
+	TEST_QUEUES=$* python3 -B tests/vm.py "$(SIM)" mtu$*
+	cp build/guest.log build/queue-$*-$(FIT).log
+	python3 -B tools/report.py --queues build/queue-$*-10.log build/queue-$*-$(FIT).log
+
+vm-test-queues-fit: image build/mtu3750/active.ihx build/mtu7500/active.ihx
+	TEST_QUEUES=1512 python3 -B tests/vm.py "$(SIM)"
+	cp build/guest.log build/queue-1512-10.log
+	TEST_QUEUES=3812 python3 -B tests/vm.py "$(SIM)"
+	cp build/guest.log build/queue-3812-10.log
+	TEST_QUEUES=3812 python3 -B tests/vm.py "$(SIM)" mtu3750
+	cp build/guest.log build/queue-3812-4.log
+	TEST_QUEUES=7648 python3 -B tests/vm.py "$(SIM)"
+	cp build/guest.log build/queue-7648-10.log
+	TEST_QUEUES=7648 python3 -B tests/vm.py "$(SIM)" mtu7500
+	cp build/guest.log build/queue-7648-2.log
+	python3 -B tools/report.py --queues build/queue-1512-10.log build/queue-3812-10.log \
+		build/queue-3812-4.log build/queue-7648-10.log build/queue-7648-2.log
 
 vm-test-rom: standalone
 	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }
@@ -102,7 +136,7 @@ sim: build/ncm.rel build/notification.rel
 wire: | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/wire.c $(LDFLAGS) -o build/wire -lusb-1.0 -pthread
 
-.PHONY: image adapter-sim loader-test
+.PHONY: image adapter-sim loader-test bench-test
 image: build/active.ihx
 
 build/active.ihx: $(PATCH_INPUTS) | build
@@ -114,15 +148,19 @@ adapter-sim: image
 loader-test: image standalone
 	PYTHONPATH=tools python3 -B tests/host.py
 
-.PHONY: standalone standalone-sim rom-sim
+bench-test:
+	PYTHONPATH=tools python3 -B tests/performance.py
+
+.PHONY: standalone standalone-sim rom-sim rom-sim-profiles
 standalone: build/standalone/active.ihx
 
 standalone-sim: standalone
 	cd build/standalone && python3 -B ../../tools/sim.py "$(SIM)" --standalone
 
-rom-sim: image standalone
+rom-sim-profiles: $(addsuffix /active.ihx,$(addprefix build/,$(VARIANTS)))
+rom-sim-profiles rom-sim: image standalone
 	@test -n "$(V9B)" || { echo "Provide V9B=/path/to/lab-code.bin"; exit 2; }
-	cd build && python3 -B ../tools/rom_sim.py "$(SIM)" "$(abspath $(V9B))"
+	cd build && python3 -B ../tools/rom_sim.py "$(SIM)" "$(abspath $(V9B))" $(if $(filter rom-sim-profiles,$@),$(VARIANTS))
 
 .PHONY: rom-soak
 ROUNDS ?= 64

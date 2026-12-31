@@ -343,15 +343,24 @@ class RomSim(Sim):
 SEED = board_seed(board_header()) if os.environ.get("TEST_BOARD") else bytes.fromhex("11 22 33 44 55 66")
 
 
+def images(original, variants):
+    for folder in (".", *variants):
+        directory = Path(folder)
+        yield directory, "ram", build_image(original, directory)
+        yield directory, "startup", startup_image(original, directory, SEED)
+    directory = Path("standalone")
+    yield directory, "standalone", original[:0xe000] + standalone_patch(directory, SEED)
+
+
 if __name__ == "__main__":
-    sim, source = sys.argv[1:]
+    sim, source, *variants = sys.argv[1:]
     original = reference(source, full=True)
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "merged.ihx"
-        for mode, merged in (("ram", build_image(original, Path("."))),
-                             ("startup", startup_image(original, Path("."), SEED)),
-                             ("standalone", original[:0xe000] + standalone_patch(Path("standalone"), SEED))):
-            test = RomSim(mode)
+        for directory, mode, merged in images(original, variants):
+            if variants:
+                print("Testing", directory, mode, flush=True)
+            test = RomSim(mode, directory)
             test.exercise_rom(merged)
             if test.boot:
                 test.reopen()

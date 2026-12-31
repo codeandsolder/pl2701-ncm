@@ -1,4 +1,6 @@
 """Private V9b bench protocol. Volatile code and scratch only. No driver detach."""
+from contextlib import contextmanager
+from errno import EPIPE
 import hashlib
 from pathlib import Path
 import sys
@@ -23,12 +25,29 @@ def reference(path, full=False):
     return data
 
 
+class ControlPace:
+    """Space the serial requests to the one MCU shared by both plugs."""
+
+    def __init__(self):
+        self.ready_at = 0.
+
+    @contextmanager
+    def request(self, gap):
+        wait = self.ready_at - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            yield
+        finally:
+            self.ready_at = time.monotonic() + gap
+
+
 class Port:
-    def __init__(self, path):
+    def __init__(self, path, pace=None):
         import usb.core
         dev = device(path)
         self.path = path
-        self.next_request = 0
+        self.pace = pace if pace is not None else ControlPace()
         self.usb = usb.core.find(idVendor=0x0711, idProduct=0x7500,
                                  bus=int(read(dev, "busnum")), address=int(read(dev, "devnum")))
         require(self.usb is not None, f"missing {path}")
@@ -39,20 +58,23 @@ class Port:
 
     def control(self, request, value, index, size):
         from usb.core import USBTimeoutError
-        # V9b had short replies and one wedged EP0 under continuous unpaced
-        # diagnostic reads. Leave time for the shared MCU to run its main loop.
-        wait = self.next_request - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-        try:
-            return bytes(self.usb.ctrl_transfer(0xc0, request, value, index, size, timeout=1000))
-        except USBTimeoutError as exc:
-            raise TimeoutError(f"{self.path} V9b request {request:02x} timeout at {index:04x}") from exc
-        finally:
-            self.next_request = time.monotonic() + .0005
+        # A full read takes 1,024 small requests on V9b. Even a 500 µs
+        # gap has seen EP0 stop answering during that sequence.
+        gap = .001 if request == 0xf7 and size == 8 else .0005
+        with self.pace.request(gap):
+            try:
+                return bytes(self.usb.ctrl_transfer(0xc0, request, value, index, size, timeout=1000))
+            except USBTimeoutError as exc:
+                raise TimeoutError(f"{self.path} V9b request {request:02x} timeout at {index:04x}") from exc
 
     def get(self, addr, size, value=6):
         return self.control(0xf7, 0x7b00 | value, addr, size)
+
+    def descriptor(self, value, index, size):
+        # The final descriptor checks immediately follow the last CODE
+        # page and use the same control path on both plugs.
+        with self.pace.request(.0005):
+            return bytes(self.usb.ctrl_transfer(0x80, 6, value, index, size, timeout=1000))
 
     def read(self, addr, count, xdata=False):
         require(0 <= addr <= 65536-count and count > 0, "read out of range")
@@ -101,8 +123,9 @@ class Port:
 
         actual = capture()
         if actual != data and not xdata:
-            print(f"{self.path} inconsistent CODE at {addr:04x}, requiring two complete rereads",
-                  file=sys.stderr, flush=True)
+            mismatch = [addr+i for i, (a, b) in enumerate(zip(actual, data, strict=True)) if a != b]
+            print(f"{self.path} CODE mismatch at {mismatch[0]:04x} ({len(mismatch)} of {len(data)} bytes). "
+                  "Checking for two matching rereads.", file=sys.stderr, flush=True)
             time.sleep(.05)
             for _ in range(2):
                 actual = capture()
@@ -124,11 +147,11 @@ class Port:
         require(0x1600 <= addr <= 0x17f1 and 0 <= b < 256, "V9b scratch only")
         try:
             data = self.get(addr, 1, b)
-        except TimeoutError:
-            if addr >= 0x17f0:
+        except OSError as exc:
+            if addr >= 0x17f0 or not (isinstance(exc, TimeoutError) or exc.errno == EPIPE):
                 raise
             data = b""
-        # A short EP0 completion does not tell us whether the byte landed.
+        # A short, stalled or timed-out completion may still have written the byte.
         # Only the scratch buffer is idempotent. Never replay a command.
         if not data and addr < 0x17f0:
             data = self.xdata(addr, 1)
@@ -136,11 +159,22 @@ class Port:
                 data = self.get(addr, 1, b)
         require(len(data) == 1 and data[0] in (b, *extra), f"write {addr:04x} failed {data.hex()}")
 
-    def stage(self, addr, data):
+    def stage(self, addr, data, *, reuse=False):
         require(0x1600 <= addr <= 0x17f0-len(data), "stage out of bounds")
+        # Consecutive profile switches usually stage the same region.
+        # Read the actual scratch bytes afresh. Never infer them from CODE.
+        current = self.xdata(addr, len(data)) if reuse else None
         for i, b in enumerate(data):
-            self.put(addr+i, b)
-        self.verify(addr, data, True)
+            if current is None or current[i] != b:
+                self.put(addr+i, b)
+        if self.xdata(addr, len(data)) != data:
+            # Confirm a mismatch before repairing scratch. Verify the whole
+            # buffer again so no commit can run with unchecked bytes.
+            actual = self.xdata(addr, len(data))
+            for offset, (expected, observed) in enumerate(zip(data, actual, strict=True)):
+                if expected != observed:
+                    self.put(addr+offset, expected)
+            self.verify(addr, data, True)
 
     def trigger(self, selector, done):
         self.put(0x17f0, selector, (done,))
@@ -167,4 +201,5 @@ class Port:
 
 
 def pair(paths=PATHS):
-    return [Port(p) for p in paths]
+    pace = ControlPace()
+    return [Port(p, pace) for p in paths]

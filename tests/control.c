@@ -10,6 +10,37 @@
     } while (0)
 static XDATA uint8_t seed[6];
 
+_Static_assert(NCM_FRAMES_FITTING(15360, 1500) == 10, "standard MTU");
+_Static_assert(NCM_FRAMES_FITTING(15360, 3750) == 4, "four jumbo frames");
+_Static_assert(NCM_FRAMES_FITTING(15360, 7500) == 2, "two jumbo frames");
+_Static_assert(NCM_FRAMES_FITTING(15360, 1512) == 10 && NCM_FRAMES_FITTING(15360, 1513) == 9,
+               "15 KiB with ten frames");
+_Static_assert(NCM_FRAMES_FITTING(15360, 3812) == 4 && NCM_FRAMES_FITTING(15360, 3813) == 3,
+               "15 KiB with four frames");
+_Static_assert(NCM_FRAMES_FITTING(15360, 7648) == 2 && NCM_FRAMES_FITTING(15360, 7649) == 1,
+               "15 KiB with two frames");
+_Static_assert(NCM_FRAMES_FITTING(61440L, 1500) == 40 && NCM_FRAMES_FITTING(61440L, 8178) == 7,
+               "60 KiB limits");
+_Static_assert(NCM_FRAMES_FITTING(8225, 8178) == 0 && NCM_FRAMES_FITTING(8226, 8178) == 1,
+               "initial NDP reservation");
+_Static_assert(NCM_FRAMES_FITTING(3068, 1501) == 1 && NCM_FRAMES_FITTING(3069, 1501) == 2,
+               "no trailing alignment required");
+
+#ifndef __SDCC_mcs51
+/* Follow cdc_ncm_align_tail one packet at a time. Linux rounds the current
+ * length up to the modulus, then adds the remainder even on odd MTUs. */
+static unsigned block_size(unsigned frames, unsigned mtu) {
+    unsigned length = 12 + 8 + 4 * (frames + 1);
+    for (unsigned i = 0; i < frames; i++) {
+        while (length % 4) {
+            length++;
+        }
+        length += 2 + 14 + mtu;
+    }
+    return length + (frames == 1 ? 4 : 0);
+}
+#endif
+
 static void request(uint8_t type, uint8_t code, uint8_t val, uint8_t iface, uint8_t len) {
     setup[0] = type;
     setup[1] = code;
@@ -24,6 +55,18 @@ static void request(uint8_t type, uint8_t code, uint8_t val, uint8_t iface, uint
 static int check(void) {
     uint8_t offset = 0, interfaces = 0, endpoints = 0, functions = 0, i;
     const CODE uint8_t *d;
+#ifndef __SDCC_mcs51
+    for (unsigned mtu = 1280; mtu <= 8178; mtu++) {
+        for (unsigned frames = 1; frames <= 40; frames++) {
+            unsigned size = block_size(frames, mtu);
+            if (size > 65535) {
+                break;
+            }
+            CHECK(NCM_FRAMES_FITTING(size, mtu) == frames);
+            CHECK(NCM_FRAMES_FITTING(size - 1, mtu) == frames - 1);
+        }
+    }
+#endif
     CHECK(ncm_config[0] == 9 && ncm_config[1] == 2 && ncm_config[2] == NCM_CONFIG_LEN &&
           !ncm_config[3] && ncm_config[4] == 2 && ncm_config[5] == 1);
     while (offset < NCM_CONFIG_LEN) {

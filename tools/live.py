@@ -14,14 +14,14 @@ SKIP_CLASS = ljmp(0xe7fe)
 DATA = tuple(k for k in SLOTS if k not in ("DISPATCH", "SETUP", "MAIN", "PADDING"))
 
 
-def commit(port, name, old, new):
+def commit(port, name, old, new, *, reuse=False):
     area = SLOTS[name]
     require(len(old) == len(new) == area.stop-area.start, "wrong region size")
     if old == new:
         return
     port.state()
     port.verify(area.start, old)
-    port.stage(0x1600, new)
+    port.stage(0x1600, new, reuse=reuse)
     port.put(0x17ef, list(SLOTS).index(name))
     port.state()
     port.trigger(0xc1, 0xd1)
@@ -46,11 +46,16 @@ def check_image(ports, image, directory=None):
 
 
 def snapshot(ports, path):
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(path)
     p = ports[0]
     p.state()
     patch = p.read(0xe000, 8192)
     require(hashlib.sha256(patch).hexdigest() == PATCH_SHA256, "need the unmodified V9b lab patch")
-    check_image(ports, bytes(0xe000) + patch)
+    # The known digest verifies every byte from the first end. Reading
+    # it again would add 1,024 requests to the shared control path.
+    print(f"{p.path} verified 8192 CODE bytes", flush=True)
+    check_image(ports[1:], bytes(0xe000) + patch)
     with path.open("xb") as file:
         file.write(patch)
     print(f"saved initial V9b patch to {path}")
@@ -139,7 +144,8 @@ def switch(ports, original, old, image, previous, directory):
     # hooks, MACs, FIFO allocation and the loader stay identical throughout.
     check_image(ports, old, previous)
     quiesce(ports)
-    change(ports[0], name, old, image)
+    area = SLOTS[name]
+    commit(ports[0], name, old[area], image[area], reuse=True)
     check_image(ports, image, directory)
     descriptors(ports, image, directory)
 
@@ -150,9 +156,9 @@ def descriptors(ports, image, directory):
     macs = []
     for port in ports:
         for size in (9, 112, 255):
-            cfg = bytes(port.usb.ctrl_transfer(0x80, 6, 0x0200, 0, size, timeout=1000))
+            cfg = port.descriptor(0x0200, 0, size)
             require(cfg == expected[:size], f"configuration mismatch {port.path} {cfg.hex()}")
-        mac = bytes(port.usb.ctrl_transfer(0x80, 6, 0x0304, 0x0409, 255, timeout=1000))
+        mac = port.descriptor(0x0304, 0x0409, 255)
         require(len(mac) == 26 and mac[:2] == bytes([26, 3]), f"bad MAC string {mac!r}")
         macs.append(mac[2:].decode("utf-16le"))
         print(f"{port.path} NCM descriptors verified, MAC {macs[-1]}", flush=True)
@@ -176,7 +182,19 @@ def check_binding(ports, image, directory):
         require(current[18:] == expected, f"{path} cached USB configuration is stale")
         interfaces = set(USB.glob(f"{path}:1.*"))
         control = USB / f"{path}:1.0"
-        require(interfaces == {control, USB / f"{path}:1.1"}, f"unexpected interfaces on {path}")
+        data = USB / f"{path}:1.1"
+        require(interfaces == {control, data}, f"unexpected interfaces on {path}")
+        # A transient SET_INTERFACE stall can leave both interfaces
+        # unclaimed after probe. Retry the stock driver once, only on the
+        # identified NCM configuration. Leave existing bindings alone.
+        bind = USB.parent / "drivers/cdc_ncm/bind"
+        if bind.is_file() and not any((d / "driver").is_symlink() for d in (control, data)):
+            print(f"{path} retrying Linux cdc_ncm probe", flush=True)
+            try:
+                bind.write_text(control.name)
+            except OSError:
+                if (control / "driver").resolve().name != "cdc_ncm":
+                    raise
         require((control / "driver").resolve().name == "cdc_ncm", f"{path} missing Linux cdc_ncm")
         iface, = (control / "net").iterdir()
         print(f"{path} bound cdc_ncm on {iface.name}", flush=True)
@@ -238,6 +256,13 @@ def recover(ports, original, image):
     if selector:
         p.state(selector)
         p.put(0x17f0, 0)
+        for port in ports:
+            port.state()
+    # An aborted scratch write can leave all CODE at the verified original.
+    # There is no patch to restore in that case.
+    if observed == original:
+        quiesce(ports)
+        return
     restore(ports, original, observed)
 
 
@@ -308,7 +333,7 @@ def main():
     elif opt.action == "restore":
         restore(ports, original, image, opt.build)
     elif opt.action == "cycle":
-        check_image(ports, image)
+        check_image(ports, image, opt.build)
         if opt.port:
             ports[0].solo()
     import usb.util

@@ -1,6 +1,7 @@
 """Two USB/IP loopback devices, run only by the diskless test guest."""
 from collections import deque
 import errno
+from itertools import pairwise
 import json
 from pathlib import Path
 import socket
@@ -10,6 +11,7 @@ import time
 import traceback
 
 from autolink import test
+from bench import ping_samples, snapshot
 from check import traffic
 from controller import Controller
 from fixture import command, ns, require
@@ -66,17 +68,30 @@ def check_block(data, limits, segment):
     signature, length, following = struct.unpack_from("<4sHH", data, ndp)
     require(signature == b"NCM0" and length >= 16 and length % 4 == 0 and not following, "bad NDP16")
     stop = ndp + length
-    require(stop <= total and data[stop-4:stop] == bytes(4), "missing NDP terminator")
-    ranges = [(0, size), (ndp, stop)]
-    for pos in range(ndp+8, stop-4, 4):
-        start, amount = struct.unpack_from("<HH", data, pos)
-        require(14 <= amount <= segment and start+amount <= total, "Ethernet frame size")
-        require((start+14) % divisor == remainder, "misaligned datagram payload")
-        ranges.append((start, start+amount))
-    require(1 <= len(ranges)-2 <= maximum, "frame count")
-    ranges.sort()
-    require(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), "overlapping NTB contents")
-    return len(ranges)-2
+    require(stop <= total and data[stop-4:stop] == b"\0\0\0\0", "missing NDP terminator")
+    count = (length - 12) // 4
+    require(1 <= count <= maximum, "frame count")
+    # Linux normally lists packets in byte order after the NDP. The
+    # previous end then suffices to check them all for overlap.
+    entries = data[ndp+8:stop-4]
+    previous = stop
+    ordered = True
+    for start, amount in struct.iter_unpack("<HH", entries):
+        end = start+amount
+        if not (14 <= amount <= segment and end <= total):
+            raise RuntimeError("Ethernet frame size")
+        if (start+14) % divisor != remainder:
+            raise RuntimeError("misaligned datagram payload")
+        if start < previous:
+            ordered = False
+        previous = end
+    if not ordered:
+        # A legal block may also place data before the NDP or out of order.
+        ranges = [(0, size), (ndp, stop)]
+        ranges.extend((p, p+n) for p, n in struct.iter_unpack("<HH", entries))
+        ranges.sort()
+        require(all(a[1] <= b[0] for a, b in pairwise(ranges)), "overlapping NTB contents")
+    return count
 
 
 class Bridge:
@@ -129,6 +144,11 @@ class Bridge:
                 side.blocks += 1
 
 
+# USB/IP command header, transfer flags and length, three unused fields
+# and the setup packet. An unlink uses the flags slot for the target ID.
+REQUEST = struct.Struct("!7I12x8s")
+
+
 class Side:
     def __init__(self, bridge, p, vport, high=HS):
         self.bridge, self.p, self.vport = bridge, p, vport
@@ -169,10 +189,10 @@ class Side:
         size = len(data) if actual is None else actual
         self.sock.sendall(struct.pack("!II12xiI20x", 3, seq, status, size) + data)
 
-    def packet(self, head, data):
-        cmd, seq, _, direction, ep, flags, length = struct.unpack_from("!7I", head)
+    def packet(self, request, data):
+        cmd, seq, _, direction, ep, flags, length, setup = request
         if cmd == 2:
-            target = struct.unpack_from("!I", head, 20)[0]
+            target = flags
             status = 0
             for queue in (self.rx, self.out, self.irq):
                 item = next((item for item in queue if item[0] == target), None)
@@ -183,8 +203,8 @@ class Side:
             return
         require(cmd == 1, "unknown request")
         if ep == 0:
-            answer = self.bridge.fw.control(self.p, head[40:], data)
-            print("EP0", round(time.monotonic(), 4), self.p, head[40:].hex(),
+            answer = self.bridge.fw.control(self.p, setup, data)
+            print("EP0", round(time.monotonic(), 4), self.p, setup.hex(),
                   len(answer) if answer is not None else "stall")
             if answer is None:
                 self.reply(seq, status=-errno.EPIPE)
@@ -202,15 +222,22 @@ class Side:
     def process(self):
         try:
             while True:
-                head = self.sock.recv(48, socket.MSG_WAITALL)
+                head = self.sock.recv(REQUEST.size, socket.MSG_WAITALL)
                 if not head:
                     return
-                cmd, _, _, direction, ep, _, length = struct.unpack_from("!7I", head)
-                data = self.sock.recv(length, socket.MSG_WAITALL) if cmd == 1 and not direction and length else b""
+                if len(head) != REQUEST.size:
+                    require(self.closing, "incomplete USB/IP header")
+                    return
+                request = REQUEST.unpack(head)
+                cmd, _, _, direction, ep, _, length, _ = request
+                size = length if cmd == 1 and not direction else 0
+                data = self.sock.recv(size, socket.MSG_WAITALL) if size else b""
                 with self.bridge.lock:
                     if self.closing:
                         return
-                    self.packet(head, data)
+                    if len(data) != size:
+                        raise RuntimeError("incomplete USB/IP payload")
+                    self.packet(request, data)
                     self.bridge.poll(cmd == 1 and ep in (0, 1))
         except Exception as exc:
             if self.closing and isinstance(exc, OSError):
@@ -229,10 +256,29 @@ def wait_for(bridge, condition):
     raise RuntimeError(f"guest timed out\n{(VHCI/'status').read_text()}\n{command('ip','-br','link')}")
 
 
+def timer_test(names, ifaces, frames):
+    """Measure sparse traffic through the real Linux driver in the USB/IP guest."""
+    for timer in (400, 40, 0, 400):
+        for name, iface in zip(names, ifaces, strict=True):
+            attr = f"/sys/class/net/{iface}/cdc_ncm/tx_timer_usecs"
+            command(*ns(name, "sh", "-ec", f"echo {timer} >{attr}; read n <{attr}; test $n = {timer}"))
+        before = snapshot(names, ifaces)
+        rtt = ping_samples(names[0], "192.0.2.2", 10)
+        after = snapshot(names, ifaces)
+        timeouts = [b["driver"]["tx_reason_timeout"] - a["driver"]["tx_reason_timeout"]
+                    for a, b in zip(before, after, strict=True)]
+        require(not rtt["lost"], "sparse ICMP loss")
+        if frames == 1 or timer == 0:
+            require(timeouts == [0, 0], "unexpected aggregation timer")
+        else:
+            require(min(timeouts) > 0, "missing aggregation timer")
+        print("Guest ping", frames, "frames,", timer, "us", json.dumps(rtt), "timer flushes", timeouts)
+
+
 def main():
     require(Path("/run/firmware-test-guest").read_text().strip() == "pl2701", "test guest only")
-    vports = [int(l.split()[1]) for l in (VHCI/"status").read_text().splitlines()
-              if l.startswith("hs" if HS else "ss")]
+    vports = [int(line.split()[1]) for line in (VHCI/"status").read_text().splitlines()
+              if line.startswith("hs" if HS else "ss")]
     bridge = Bridge()
     interfaces = Path("/sys/class/net")
     ifaces = [None, None]
@@ -292,7 +338,7 @@ def main():
     if HS:
         # A SuperSpeed receiver sees each full High Speed packet as short.
         # The two interfaces must enumerate but remain disconnected.
-        ss = next(int(l.split()[1]) for l in (VHCI/"status").read_text().splitlines() if l.startswith("ss"))
+        ss = next(int(line.split()[1]) for line in (VHCI/"status").read_text().splitlines() if line.startswith("ss"))
         Side(bridge, 1, ss, high=False)
         bind(1, high=False)
         time.sleep(.15)
@@ -315,12 +361,21 @@ def main():
         expected = "Speed: 200Mb/s" if HS else "Speed: 2500Mb/s"
         require(expected in command(*ns(names[p], "ethtool", ifaces[p])), "missing speed event")
         addresses(p)
+    if Path("/timers").is_file():
+        timer_test(names, ifaces, bridge.fw.limits[-1])
+    if Path("/tuning.py").is_file():
+        from tuning import compare
+        compare(names, ifaces, bridge.fw.limits)
+        for side in tuple(bridge.sides):
+            side.disconnect()
+        bridge.fw.close()
+        return
     traffic(names, ifaces, 1500, 2**23 if HS else 2**20)
     for p in (1, 0):
         # A configured device can lose its data alternate setting without
         # a physical disconnect. Send real SET_CONFIGURATIONs through Linux.
         configs[p].write_text("0")
-        wait_for(bridge, lambda: not carrier(1-p))
+        wait_for(bridge, lambda peer=1-p: not carrier(peer))
         require(not bridge.fw.x[0x17ea], "stale link after unconfigure")
         configs[p].write_text("1")
         bind(p)
@@ -330,21 +385,29 @@ def main():
         print("Reconfigured", names[p])
     for p in (0, 1):
         bridge.sides[p].disconnect()
-        wait_for(bridge, lambda: not carrier(1-p))
-        wait_for(bridge, lambda: ifaces[p] not in command("ip", "-n", names[p], "-br", "link"))
+        wait_for(bridge, lambda peer=1-p: not carrier(peer))
+        wait_for(bridge, lambda side=p: ifaces[side] not in command("ip", "-n", names[side], "-br", "link"))
         attach(p)
         addresses(p)
         wait_for(bridge, connected)
         traffic(names, ifaces, 1500, 2**19)
         print("Reconnected", names[p])
-    for mtu in (() if HS else (7500, 7628, bridge.fw.segment-14)):
-        for name, iface in zip(names, ifaces):
+    for mtu in (() if HS else (3750, 7500, 7628, bridge.fw.segment-14)):
+        for name, iface in zip(names, ifaces, strict=True):
             command("ip", "-n", name, "link", "set", iface, "mtu", str(mtu))
         traffic(names, ifaces, mtu, 2**20)
         print("Verified MTU", mtu)
     print("Forwarded NTBs", [s.blocks for s in bridge.sides])
     print("Checked Ethernet frames", [s.frames for s in bridge.sides])
     print("Maximum NTB sizes", [s.biggest for s in bridge.sides])
+    if Path("/latency").is_file():
+        require(bridge.fw.limits[-1] == 1 and all(s.blocks == s.frames > 0 for s in bridge.sides),
+                "expected one Ethernet frame per transfer on both ports")
+        for side in snapshot(names, ifaces):
+            driver = side["driver"]
+            require(driver["tx_reason_timeout"] == 0 and
+                    driver["tx_reason_max_datagram"] == driver["tx_ntbs"] > 0,
+                    "Linux waited for a batch on the single-frame profile")
     if LARGE:
         require(all(s.biggest > 16384 for s in bridge.sides), "large transfers were not exercised")
     require(not bridge.error, "bridge failed")

@@ -1,2 +1,8 @@
 /build/
 __pycache__/
+
+# Local device backups, generated firmware and USB captures
+*.bin
+*.ihx
+*.pcap
+*.pcapng

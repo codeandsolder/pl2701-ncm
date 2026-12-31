@@ -15,6 +15,17 @@ KERNEL = os.environ.get("TEST_KERNEL", platform.release())
 MODULES = Path("/usr/lib/modules") / KERNEL
 
 
+def reply_size(workload, override):
+    """Optional independent TCP probes during an iperf3 workload."""
+    if override is None:
+        return 4096 if workload in ("interactive", "window", "busy") else 0
+    if workload in ("bursts", "followups"):
+        sys.exit("TEST_REPLY_BYTES requires a background transfer")
+    if override not in ("64", "4096", "65536"):
+        sys.exit("expected 64, 4096 or 65536 for TEST_REPLY_BYTES")
+    return int(override)
+
+
 def put(root, source, target=None):
     target = root / str(target or source).lstrip("/")
     if not target.exists():
@@ -47,7 +58,7 @@ def prepare(root):
             program(root, path)
     program(root, Path(shutil.which(sys.argv[1]) or sys.argv[1]), "s51")
     variant = sys.argv[2] if len(sys.argv) > 2 else "."
-    if variant not in (".", "standalone", "large", "jumbo", "twelve"):
+    if variant not in (".", "standalone", "large", "jumbo", "latency", "mtu3750", "mtu7500", "twelve"):
         sys.exit("unknown firmware variant")
     build = ROOT / "build" / variant
     if len(sys.argv) > 3:
@@ -59,6 +70,55 @@ def prepare(root):
         (root / variant).touch()
     if os.environ.get("TEST_QUEUES"):
         put(root, ROOT / "tests/queues.py", "queues.py")
+        put(root, ROOT / "tools/tune.py", "tune.py")
+        if os.environ["TEST_QUEUES"] != "1":
+            (root / "queue-mtu").write_text(str(int(os.environ["TEST_QUEUES"])))
+    if os.environ.get("TEST_TIMERS"):
+        (root / "timers").touch()
+    if os.environ.get("TEST_TUNING"):
+        if os.environ["TEST_TUNING"] not in ("default", "reverse"):
+            sys.exit("select default or reverse for the tuning comparison")
+        workload = os.environ.get("TEST_LOAD", "mixed")
+        if workload not in ("mixed", "udp", "multi", "bursts", "followups", "busy", "interactive", "window"):
+            sys.exit("select mixed, udp, multi, bursts, followups, busy, interactive or window for TEST_LOAD")
+        default_mtu = {"jumbo": 8178, "mtu3750": 3750, "mtu7500": 7500}.get(variant, 1500)
+        mtu = int(os.environ.get("TEST_MTU", str(default_mtu)))
+        if not 1280 <= mtu <= (1500 if os.environ.get("TEST_HS") else 8178):
+            sys.exit("TEST_MTU outside guest driver limits")
+        (root / "test-mtu").write_text(str(mtu))
+        (root / "workload").write_text(workload)
+        (root / "reply-bytes").write_text(str(reply_size(workload, os.environ.get("TEST_REPLY_BYTES"))))
+        if workload == "followups":
+            size = int(os.environ.get("TEST_DOWNLOAD_KIB", "4096"))
+            if size not in (256, 1024, 4096):
+                sys.exit("expected 256, 1024 or 4096 for TEST_DOWNLOAD_KIB")
+            (root / "download-bytes").write_text(str(size*1024))
+        elif workload != "bursts":
+            program(root, Path("/usr/bin/iperf3"))
+            program(root, Path("/usr/bin/tc"))
+        if workload == "udp":
+            program(root, Path("/usr/bin/cat"))
+            size = int(os.environ.get("TEST_UDP_BUFFER", "0"))
+            if size < 0:
+                sys.exit("expected a non-negative TEST_UDP_BUFFER")
+            (root / "udp-buffer").write_text(str(size))
+            burst = int(os.environ.get("TEST_UDP_BURST", "1"))
+            if not 1 <= burst <= 1000:
+                sys.exit("expected 1..1000 packets per TEST_UDP_BURST")
+            (root / "udp-burst").write_text(str(burst))
+            back = int(os.environ.get("TEST_RETURN_MBPS", "0"))
+            if back < 0:
+                sys.exit("expected a non-negative TEST_RETURN_MBPS")
+            (root / "return-mbps").write_text(str(back))
+        if workload == "window":
+            size = int(os.environ.get("TEST_TCP_BUFFER", "262144"))
+            if size <= 0 or variant == "latency":
+                sys.exit("the TCP window comparison needs a positive buffer and a batching profile")
+            (root / "tcp-buffer").write_text(str(size))
+        put(root, ROOT / "tools/tune.py", "tune.py")
+        put(root, ROOT / "tests/tuning.py", "tuning.py")
+        if os.environ.get("TEST_TUNING") == "reverse":
+            (root / "reverse-order").touch()
     if os.environ.get("TEST_HS"):
         if variant != "standalone":
             sys.exit("USB 2 tests require the standalone patch")
@@ -109,10 +169,10 @@ def prepare_rom(root, build, path):
     test = RomSim("standalone", build)
     test.start(image)
     (root / "active.ihx").write_text(intel_hex(image))
-    (root / "startup.cmd").write_text("\n".join(l for l in test.log if not l.startswith("expression")))
+    (root / "startup.cmd").write_text("\n".join(line for line in test.log if not line.startswith("expression")))
 
 
-def main():
+def boot(log):
     kernel = MODULES / "vmlinuz"
     if not kernel.is_file():
         sys.exit(f"need a readable Linux kernel at {kernel}")
@@ -131,14 +191,50 @@ def main():
                "-monitor", "none", "-serial", "stdio", "-nic", "none", *cpu, "-smp", "2",
                "-m", "768", "-kernel", kernel, "-initrd", initrd,
                "-append", "console=ttyS0 panic=-1 quiet loglevel=4"]
-        log = ROOT / "build/guest.log"
         with log.open("wb") as out:
-            sp.run(cmd, stdin=sp.DEVNULL, stdout=out, stderr=sp.STDOUT, timeout=100, check=True)
+            try:
+                sp.run(cmd, stdin=sp.DEVNULL, stdout=out, stderr=sp.STDOUT, timeout=100, check=True)
+            except sp.TimeoutExpired:
+                sys.exit(f"guest timed out after 100 seconds, inspect {log}")
         text = log.read_text(errors="replace")
-        print(text[-3500:])
-        if "GUEST TEST PASSED" not in text or any(tag in text for tag in
-                                                ("BUG:", "WARNING:", "Oops:", "Kernel panic", "Traceback")):
-            sys.exit("guest failure, inspect build/guest.log")
+        failed = "GUEST TEST PASSED" not in text or any(tag in text for tag in
+                                                       ("BUG:", "WARNING:", "Oops:", "Kernel panic", "Traceback"))
+        if failed or log.name == "guest.log":
+            print(text[-3500:])
+        if failed:
+            sys.exit(f"guest failure, inspect {log}")
+
+
+def main():
+    if os.environ.get("TEST_TUNING") != "both":
+        return boot(ROOT / "build/guest.log")
+
+    # Keep both complete serial logs, even if a later boot or report
+    # fails. Include the run ID in each name for combining CSVs later.
+    directory = Path(tempfile.mkdtemp(dir=ROOT / "build", prefix="tuning-"))
+    logs = []
+    workload = os.environ.get("TEST_LOAD", "mixed")
+    try:
+        for order in ("default", "reverse"):
+            os.environ["TEST_TUNING"] = order
+            log = directory / f"{directory.name}-{order}.log"
+            print(f"Running {workload} in {order} order on {KERNEL}, saving {log}", flush=True)
+            boot(log)
+            logs.append(log)
+    finally:
+        os.environ["TEST_TUNING"] = "both"
+
+    reports = ("tuning",)
+    if workload == "mixed":
+        reports = ("tuning", "requests")
+    elif workload in ("bursts", "followups"):
+        reports = ("requests",)
+    for kind in reports:
+        cmd = [sys.executable, "-B", ROOT / "tools/report.py", "--"+kind, *logs]
+        sp.run(cmd, check=True)
+        with (directory / f"{kind}.csv").open("w") as file:
+            sp.run([*cmd, "--csv"], stdout=file, check=True)
+    print(f"Saved logs and CSVs in {directory}")
 
 
 if __name__ == "__main__":
